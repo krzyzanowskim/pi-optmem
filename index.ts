@@ -25,9 +25,9 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
 import { memoryDir, pretty, recent, runMemo, stats } from "./memo.ts";
 
 const MEMORY_DIR = memoryDir();
@@ -55,14 +55,14 @@ const WAKE_CHROME = /^(Your memory, part \d+ of \d+, .*|Not awake yet\. Run: .*)
 function wakeAll(): Wake {
 	const parts: string[] = [];
 	let res = runMemo(["wake"]);
-	for (let i = 0; ; i++) {
+	for (;;) {
 		if (res.code !== 0) {
 			if (!res.output.startsWith("Cannot wake")) throw new Error(res.output);
 			return { text: [...parts, res.output].join("\n"), refused: true, limit: recent(0).entryChars };
 		}
 		parts.push(res.output);
 		const more = res.output.match(/Not awake yet\. Run: \S+ wake (\d+) (\d+)/);
-		if (!more || i >= 20) break;
+		if (!more) break;
 		res = runMemo(["wake", more[1], more[2]]);
 	}
 	// Memory lines start with "#", so a bare "You are awake." line is the end.
@@ -444,7 +444,7 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 			// The prompt as memo prints it, minus the CLI instructions.
 			const task = res.output
 				.split("\n")
-				.filter((l) => !/^Run: |remains? after this one\.$/.test(l))
+				.filter((l) => !/^Run: |^(?:1 compression remains|\d+ compressions remain) after this one\.$/.test(l))
 				.join("\n")
 				.trim();
 			let line: string | null = null;
@@ -632,13 +632,14 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 
 	// Compaction already invalidated the cached prompt, and summarized away the
 	// notes taken this session: the moment to bring the snapshot up to date.
-	pi.on("session_compact", async () => {
+	pi.on("session_compact", async (_event, ctx) => {
 		if (!wake) return;
 		try {
 			refreshWake();
 		} catch {
 			/* keep the previous snapshot */
 		}
+		markBranch(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {

@@ -5,6 +5,9 @@
   "keywords": ["pi-package", "pi-extension", "memory", "agent-memory", "optmem"],
   "license": "SEE LICENSE IN README.md",
   "type": "module",
+  "scripts": {
+    "test": "node --test memo.test.ts index.test.ts"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/krzyzanowskim/pi-optmem.git"
@@ -20,5 +23,8 @@
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-tui": "*"
+  },
+  "dependencies": {
+    "typebox": "1.3.27"
   }
 }

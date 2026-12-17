@@ -1,6 +1,6 @@
 # pi-optmem
 
-[OptMem](https://github.com/VictorTaelin/OptMem) as a Pi extension. OptMem is Victor Taelin's permanent memory for AI agents; this package ships a TypeScript port, so installing the extension is the only setup. No python3, no `curl | sh`. Node builtins only.
+[OptMem](https://github.com/VictorTaelin/OptMem) as a Pi extension. OptMem is Victor Taelin's permanent memory for AI agents; this package ships a TypeScript port, so installing the extension is the only setup. No python3, no `curl | sh`.
 
 ## Install
 

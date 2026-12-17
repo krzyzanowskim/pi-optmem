@@ -26,6 +26,7 @@ import {
 	openSync,
 	readFileSync,
 	readSync,
+	renameSync,
 	statSync,
 	writeFileSync,
 	writeSync,
@@ -213,7 +214,10 @@ function writeConfig(d: string, over: Record<string, number>): void {
 		const prefix = Object.hasOwn(over, k) ? "" : "# ";
 		out.push(`${prefix.padEnd(2)}${k.padEnd(12)} = ${String(Object.hasOwn(over, k) ? over[k] : def).padEnd(6)} # ${what}`);
 	}
-	writeFileSync(join(d, "config"), out.join("\n") + "\n", "utf8");
+	const path = join(d, "config");
+	const temporary = `${path}.${process.pid}.tmp`;
+	writeFileSync(temporary, out.join("\n") + "\n", "utf8");
+	renameSync(temporary, path);
 }
 
 function logPath(d: string): string {
@@ -664,18 +668,28 @@ function cmdNap(ctx: Ctx, args: string[]): string {
 }
 
 function cmdConfig(ctx: Ctx, args: string[]): string {
-	const over = overrides(ctx.d);
-	for (const a of args) {
-		const eq = a.indexOf("=");
-		const k = (eq < 0 ? a : a.slice(0, eq)).trim().toUpperCase();
-		const v = eq < 0 ? "" : a.slice(eq + 1).trim();
-		if (eq < 0 || !Object.hasOwn(KNOBS, k)) {
-			die(`usage: ${ME} config [NAME=VALUE ...]   # NAME one of ${Object.keys(KNOBS).join(", ")}`);
+	let over: Record<string, number>;
+	if (args.length) {
+		const unlock = locked(ctx.d);
+		try {
+			over = overrides(ctx.d);
+			for (const a of args) {
+				const eq = a.indexOf("=");
+				const k = (eq < 0 ? a : a.slice(0, eq)).trim().toUpperCase();
+				const v = eq < 0 ? "" : a.slice(eq + 1).trim();
+				if (eq < 0 || !Object.hasOwn(KNOBS, k)) {
+					die(`usage: ${ME} config [NAME=VALUE ...]   # NAME one of ${Object.keys(KNOBS).join(", ")}`);
+				}
+				if (v) over[k] = size(k, v);
+				else delete over[k];
+			}
+			writeConfig(ctx.d, over);
+		} finally {
+			unlock();
 		}
-		if (v) over[k] = size(k, v);
-		else delete over[k];
+	} else {
+		over = overrides(ctx.d);
 	}
-	if (args.length) writeConfig(ctx.d, over);
 	return Object.entries(KNOBS)
 		.map(
 			([k, [def, what]]) =>
