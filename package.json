@@ -1,6 +1,6 @@
 {
   "name": "@krzyzanowskim/pi-optmem",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "OptMem permanent memory for Pi, bundled — installing this extension is the whole setup",
   "keywords": ["pi-package", "pi-extension", "memory", "agent-memory", "optmem"],
   "license": "SEE LICENSE IN README.md",
@@ -22,9 +22,7 @@
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
-  },
-  "dependencies": {
-    "typebox": "1.3.27"
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
   }
 }
