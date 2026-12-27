@@ -80,6 +80,16 @@ function globalStoreDir(): string {
 	return memoryDir();
 }
 
+/** Route an unscoped note to global only for clear user-preference lines with no project reference. */
+export function guardScope(text: string, root: string): "global" | "project" {
+	if (!/^(?:user\s+(?:rule|prefers?|wants?|correction|dislikes?)|preference)\b/i.test(text)) return "project";
+	const name = root.slice(root.lastIndexOf(sep) + 1);
+	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	if (name && new RegExp(`\\b${escaped}\\b`, "i").test(text)) return "project";
+	if (text.toLowerCase().includes(root.toLowerCase())) return "project";
+	return "global";
+}
+
 /** Run a synchronous memo call against one store without touching callers' env. */
 function inStore<T>(dir: string, fn: () => T): T {
 	const prev = process.env.MEMORY_DIR;
@@ -410,7 +420,11 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 					...(code !== 0 ? { isError: true } : {}),
 				};
 			}
-			const slot = slotFor(params.scope);
+			const guarded =
+				params.command === "note" && params.scope === undefined && args.length === 1
+					? guardScope(args[0], projectRoot(ctx.cwd))
+					: undefined;
+			const slot = slotFor(guarded ?? params.scope);
 			const res = inStore(slot.dir, () => runMemo([params.command, ...args]));
 			afterTool(slot, params.command, args, res.code);
 			let text = res.output;
@@ -420,6 +434,9 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 				text = text.split("\n\n")[0];
 			} else if (params.command === "note" && text.includes("Run: memo nap")) {
 				text += `\n(Submit this compression with scope: "${slot.scope}".)`;
+			}
+			if (guarded === "global") {
+				text += `\n(Routed to global memory by scope guard; pass scope explicitly to override.)`;
 			}
 			// "Cannot wake" (exit 1) is not a failure: it carries the compression
 			// the model must do next. Everything else non-zero is a usage error.
@@ -494,22 +511,32 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 	}
 
 	async function distill(ctx: ExtensionContext, conversation: string): Promise<void> {
-		const slot = projectSlot();
-		if (!slot.wake) return;
-		// The log, not the snapshot: it holds this session's notes too.
-		const known = inStore(slot.dir, () => recent(12));
-		const line = await ask(
+		const pSlot = projectSlot();
+		const gSlot = globalSlot();
+		if (!pSlot.wake && !gSlot.wake) return;
+		// The logs, not the snapshots: they hold this session's notes too.
+		const pKnown = pSlot.wake ? inStore(pSlot.dir, () => recent(8)) : { lines: [], entryChars: 280 };
+		const gKnown = gSlot.wake ? inStore(gSlot.dir, () => recent(6)) : { lines: [], entryChars: 280 };
+		const entryChars = pSlot.wake ? pKnown.entryChars : gKnown.entryChars;
+		const reply = await ask(
 			ctx,
-			`You maintain a permanent one-line-per-memory store for the agent you serve on ONE project. Extract at most ONE line of lasting project-specific value from the conversation, at most ${known.entryChars} bytes: a decision, a fact about the codebase or user, a completed task worth remembering. Skip generic cross-project preferences. Never duplicate what is already known. If nothing qualifies, reply exactly: NOTHING`,
-			`Already known (newest memories):\n${known.lines.join("\n") || "(none)"}\n\nConversation:\n${conversation}\n\nReply with the one memory line, or NOTHING.`,
+			`You maintain two permanent memory stores for the agent you serve. GLOBAL is for the user's cross-project preferences, habits, and facts that apply in every project. PROJECT is for facts, decisions, and state specific to this project only. Extract at most ONE line of lasting value from the conversation, at most ${entryChars} bytes. Reply with "GLOBAL: <line>" for a cross-project user preference or fact, "PROJECT: <line>" for anything specific to this project, or exactly NOTHING if nothing qualifies. Never duplicate what is already known.`,
+			`Already known (global):\n${gKnown.lines.join("\n") || "(none)"}\n\nAlready known (project):\n${pKnown.lines.join("\n") || "(none)"}\n\nConversation:\n${conversation}\n\nReply with GLOBAL: <line>, PROJECT: <line>, or NOTHING.`,
 		);
-		if (!line || /^NOTHING\b/i.test(line)) return;
-		const text = fitBytes(line, known.entryChars);
+		if (!reply || /^NOTHING\b/i.test(reply)) return;
+		const m = /^(GLOBAL|PROJECT):\s*(.*)$/i.exec(reply);
+		const scope = m ? m[1].toLowerCase() as "global" | "project" : "project";
+		const body = m ? m[2].trim() : reply;
+		if (!body || /^NOTHING\b/i.test(body)) return;
+		const slot = slotFor(scope);
+		if (!slot.wake) return;
+		const text = fitBytes(body, slot.wake.limit);
 		const res = inStore(slot.dir, () => runMemo(["note", text]));
 		if (res.code !== 0) return;
 		const id = res.output.match(/^Saved as #(\d+)\./)?.[1] ?? "?";
-		autoNoted.push(`#${id} ${text}`);
-		status(ctx, `noted #${id} "${clip(text, 60)}"`);
+		const tag = slot.scope === "global" ? "global " : "";
+		autoNoted.push(`[${slot.scope}] #${id} ${text}`);
+		status(ctx, `noted ${tag}#${id} "${clip(text, 60)}"`);
 		slot.offerNap = true;
 	}
 
@@ -590,7 +617,7 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 	const SUBCOMMANDS: [string, string][] = [
 		["recall", "<regex> — search both stores"],
 		["config", "[global] [NAME=VALUE …] — show or change sizes"],
-		["autonote", "on|off — distill each exchange into a project memory"],
+		["autonote", "on|off — distill each exchange into a global or project memory"],
 		["autonap", "on|off — do compressions between runs"],
 		["model", "<provider/id>|default — the model auto-note and auto-compress use"],
 	];

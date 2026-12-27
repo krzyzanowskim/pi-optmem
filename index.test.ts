@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { runMemo, stats } from "./memo.ts";
-import { projectRoot, projectStoreDir } from "./index.ts";
+import { guardScope, projectRoot, projectStoreDir } from "./index.ts";
 
 const cleanups: string[] = [];
 let instance = 0;
@@ -200,6 +200,65 @@ test("a broken project store disables only itself, leaving global working", asyn
 	await pi.events.get("before_agent_start")!(event, ctx);
 	assert.match(event.systemPromptOptions.sections.optmem, /global survives/);
 	assert.doesNotMatch(event.systemPromptOptions.sections.optmem, /#### Project memory/);
+	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
+test("scope guard routes only pure user-preference notes without project mentions", () => {
+	const root = "/Users/x/Devel/panda-app";
+	assert.equal(guardScope("User rule: never force-push", root), "global");
+	assert.equal(guardScope("User prefers tabs over spaces", root), "global");
+	assert.equal(guardScope("User prefers running panda-app tests locally", root), "project");
+	assert.equal(guardScope("User rule: build from /Users/x/Devel/panda-app", root), "project");
+	assert.equal(guardScope("Tests use a deterministic store", root), "project");
+});
+
+test("memo note guard reroutes unscoped user rules to global unless scope given", async () => {
+	const dirs = store();
+	const pi = makePi();
+	await load(pi);
+	const ctx = makeCtx("print", [], () => ({ stopReason: "stop", content: [] }));
+	await pi.events.get("session_start")!({}, ctx);
+	const tool = pi.tools[0];
+	const auto = await tool.execute("g1", { command: "note", args: ["User rule: always run tests before pushing"] }, undefined, undefined, ctx);
+	assert.equal(auto.details.scope, "global");
+	assert.match(auto.content[0].text, /Routed to global memory by scope guard/);
+	const forced = await tool.execute(
+		"g2",
+		{ command: "note", scope: "project", args: ["User rule: always run tests before pushing"] },
+		undefined,
+		undefined,
+		ctx,
+	);
+	assert.equal(forced.details.scope, "project");
+	assert.equal(inDir(dirs.global, () => stats()).memories, 1);
+	assert.equal(inDir(dirs.project, () => stats()).memories, 1);
+	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
+test("auto-note classifies GLOBAL and PROJECT replies into their stores", async () => {
+	const dirs = store();
+	const answers = ["GLOBAL: user prefers dark terminals", "PROJECT: repo builds with turbo", "GLOBAL: NOTHING"];
+	let call = 0;
+	const pi = makePi();
+	await load(pi);
+	const branch: any[] = [];
+	const ctx = makeCtx("tui", branch, () => ({
+		stopReason: "stop",
+		content: [{ type: "text", text: answers[call++] ?? "NOTHING" }],
+	}));
+	await pi.events.get("session_start")!({}, ctx);
+	for (let i = 0; i < 3; i++) {
+		branch.push(
+			message(`u${i}`, "user", `Exchange number ${i}: a sufficiently long user message about workflow preferences or project build tooling.`),
+			message(`a${i}`, "assistant", "A sufficiently long assistant reply confirming the workflow details and next steps for the project."),
+		);
+		await pi.events.get("agent_settled")!({ aborted: false }, ctx);
+		await flush();
+	}
+	assert.deepEqual(inDir(dirs.global, () => stats()).memories, 1);
+	assert.deepEqual(inDir(dirs.project, () => stats()).memories, 1);
+	assert.match(inDir(dirs.global, () => runMemo(["recall", "dark terminals"])).output, /user prefers dark terminals/);
+	assert.match(inDir(dirs.project, () => runMemo(["recall", "turbo"])).output, /repo builds with turbo/);
 	await pi.events.get("session_shutdown")!({}, ctx);
 });
 

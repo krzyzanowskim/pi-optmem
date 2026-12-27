@@ -17,11 +17,11 @@ It keeps two stores so unrelated projects don't mix:
 - **Global** (`~/.optmem/memory`, or `$MEMORY_DIR` if set): user preferences and cross-project facts, injected in every project.
 - **Project** (`~/.optmem/projects/<slug>-<hash>`): scoped to the nearest git root above the session cwd (or cwd itself outside git), injected only in that project.
 
-At session start it runs `memo wake` on both stores and puts both snapshots into the system prompt of every run, so they survive compaction. Snapshots stay fixed for the session (so the prompt cache holds) and are re-read after compaction or with `/optmem`; notes taken mid-session are in the transcript meanwhile. It registers a `memo` tool the agent uses instead of bash: `wake`, `note`, `nap`, `recall`, `zoom`, `forget`, `config`, `import`, with an optional `scope` (`"project"` default, or `"global"`). Each call is drawn as one line (`noted #41`, `compressed 0-15`); expand it for the full output.
+At session start it runs `memo wake` on both stores and puts both snapshots into the system prompt of every run, so they survive compaction. Snapshots stay fixed for the session (so the prompt cache holds) and are re-read after compaction or with `/optmem`; notes taken mid-session are in the transcript meanwhile. It registers a `memo` tool the agent uses instead of bash: `wake`, `note`, `nap`, `recall`, `zoom`, `forget`, `config`, `import`, with an optional `scope` (`"project"` default, or `"global"`). An unscoped `note` that is clearly a general user rule/preference ("User rule: …", "User prefers …") and doesn't mention the project name or path is routed to global; `recall` without `scope` searches both stores. Each call is drawn as one line (`noted #41`, `compressed 0-15`); expand it for the full output.
 
 In the interactive TUI, the extension also works between runs, with a nested model call:
 
-- **Auto-note**: after each settled exchange it may save one more memory line into the project store. The log is append-only, so each one shows in the status line (`optmem: noted #412 "…"`) and in `/optmem`.
+- **Auto-note**: after each settled exchange it may save one more memory line, classified by the model into `GLOBAL:` (cross-project preference) or `PROJECT:` (project fact) and written to that store. The log is append-only, so each one shows in the status line (`optmem: noted #412 "…"`) and in `/optmem`.
 - **Auto-compress**: it does the compressions notes make due in both stores, up to 32 per store per idle stretch, pausing when you start a run. The agent is no longer interrupted for them, unless the model call fails; then the agent does them until the next attempt succeeds. In print and RPC modes the agent does them, as upstream intends.
 
 ## Settings
