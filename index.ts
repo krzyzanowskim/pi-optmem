@@ -8,30 +8,29 @@
  * no AGENTS.md block to paste.
  *
  * What it does:
- * - Runs `memo wake` at session start and puts the memory in the system
- *   prompt of every run, as its own prompt section (survives compaction).
- * - Registers a `memo` tool so the agent records/searches/compresses
- *   memories without going through bash, drawn as one line per call.
+ * - Keeps two stores: global (~/.optmem/memory or $MEMORY_DIR, shared across
+ *   projects for user preferences and cross-project facts) and project
+ *   (~/.optmem/projects/<slug>-<hash>, scoped to the git root or cwd).
+ *   Both snapshots are injected into the system prompt of every run.
+ * - Registers a `memo` tool with an optional `scope` ("project" default,
+ *   or "global") so the agent records/searches/compresses in either store.
  * - In the TUI, between runs: distills each settled exchange into at most
- *   one memory (auto-note) and does pending compressions (auto-compress),
- *   with a nested model call, showing what it saved in the status line.
- *   Elsewhere a pending compression is handed to the agent once, as a message.
+ *   one project memory (auto-note) and does pending compressions in both
+ *   stores (auto-compress), with a nested model call.
  * - Adds /optmem: status and re-read, recall, config, and the switches for
  *   auto-note, auto-compress and the model they use.
  *
  * Upstream: https://github.com/VictorTaelin/OptMem
  */
 
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { memoryDir, pretty, recent, runMemo, stats } from "./memo.ts";
-
-const MEMORY_DIR = memoryDir();
-const MEMORY_DIR_DISPLAY = pretty(MEMORY_DIR);
 
 /** Compressions one idle stretch may do; the rest wait for the next one. */
 const NAPS_PER_IDLE = 32;
@@ -44,56 +43,122 @@ interface Wake {
 	limit: number;
 }
 
+interface Slot {
+	scope: "global" | "project";
+	title: string;
+	dir: string;
+	wake: Wake | null;
+	offerNap: boolean;
+	napStalled: boolean;
+}
+
+export function projectRoot(cwd: string): string {
+	let start = resolve(cwd);
+	try {
+		start = realpathSync(start);
+	} catch {
+		/* keep resolved path */
+	}
+	const home = homedir();
+	let dir = start;
+	for (;;) {
+		if (existsSync(join(dir, ".git"))) return dir;
+		if (dir === home || dirname(dir) === dir) return start;
+		dir = dirname(dir);
+	}
+}
+
+export function projectStoreDir(cwd: string): string {
+	const root = projectRoot(cwd);
+	const name = root.slice(root.lastIndexOf(sep) + 1) || "root";
+	const slug = name.replace(/[^a-zA-Z0-9._-]/g, "-");
+	const hash = createHash("sha256").update(root).digest("hex").slice(0, 8);
+	return join(homedir(), ".optmem", "projects", `${slug}-${hash}`);
+}
+
+function globalStoreDir(): string {
+	return memoryDir();
+}
+
+/** Run a synchronous memo call against one store without touching callers' env. */
+function inStore<T>(dir: string, fn: () => T): T {
+	const prev = process.env.MEMORY_DIR;
+	process.env.MEMORY_DIR = dir;
+	try {
+		return fn();
+	} finally {
+		if (prev === undefined) delete process.env.MEMORY_DIR;
+		else process.env.MEMORY_DIR = prev;
+	}
+}
+
+function makeSlots(cwd: string): Slot[] {
+	const gDir = globalStoreDir();
+	const pDir = projectStoreDir(cwd);
+	const global: Slot = { scope: "global", title: "Global memory", dir: gDir, wake: null, offerNap: false, napStalled: false };
+	if (pDir === gDir) return [global];
+	return [
+		global,
+		{
+			scope: "project",
+			title: `Project memory (${projectRoot(cwd)})`,
+			dir: pDir,
+			wake: null,
+			offerNap: false,
+			napStalled: false,
+		},
+	];
+}
+
 /** Transport lines of a multi-part wake; the injected memory needs none. */
 const WAKE_CHROME = /^(Your memory, part \d+ of \d+, .*|Not awake yet\. Run: .*)$/;
 
-/** `memo wake`, following the part chain until "You are awake.". A refused
- * wake ("Cannot wake…", exit 1) is kept — its compression prompt is
- * actionable — but a real store error throws so callers can disable
- * injection instead of putting error text into every prompt. The compression
- * a finished wake appends is cut off: it is handed over separately. */
-function wakeAll(): Wake {
-	const parts: string[] = [];
-	let res = runMemo(["wake"]);
-	for (;;) {
-		if (res.code !== 0) {
-			if (!res.output.startsWith("Cannot wake")) throw new Error(res.output);
-			return { text: [...parts, res.output].join("\n"), refused: true, limit: recent(0).entryChars };
+function wakeAll(dir: string): Wake {
+	return inStore(dir, () => {
+		const parts: string[] = [];
+		let res = runMemo(["wake"]);
+		for (;;) {
+			if (res.code !== 0) {
+				if (!res.output.startsWith("Cannot wake")) throw new Error(res.output);
+				return { text: [...parts, res.output].join("\n"), refused: true, limit: recent(0).entryChars };
+			}
+			parts.push(res.output);
+			const more = res.output.match(/^Not awake yet\. Run: \S+ wake (\d+) (\d+)$/m);
+			if (!more) break;
+			res = runMemo(["wake", more[1], more[2]]);
 		}
-		parts.push(res.output);
-		const more = res.output.match(/Not awake yet\. Run: \S+ wake (\d+) (\d+)/);
-		if (!more) break;
-		res = runMemo(["wake", more[1], more[2]]);
-	}
-	// Memory lines start with "#", so a bare "You are awake." line is the end.
-	const lines = parts.join("\n").split("\n");
-	const end = lines.indexOf("You are awake.");
-	return {
-		text: (end >= 0 ? lines.slice(0, end) : lines)
-			.filter((l) => !WAKE_CHROME.test(l))
-			.join("\n")
-			.trimEnd(),
-		refused: false,
-		limit: recent(0).entryChars,
-	};
+		// Memory lines start with "#", so a bare "You are awake." line is the end.
+		const lines = parts.join("\n").split("\n");
+		const end = lines.indexOf("You are awake.");
+		return {
+			text: (end >= 0 ? lines.slice(0, end) : lines)
+				.filter((l) => !WAKE_CHROME.test(l))
+				.join("\n")
+				.trimEnd(),
+			refused: false,
+			limit: recent(0).entryChars,
+		};
+	});
 }
 
-function memoryBlock(wake: Wake): string {
+function memoryBlock(ready: Slot[]): string {
+	const limit = ready[0]?.wake?.limit ?? 280;
+	const sections = ready.map((s) => `#### ${s.title}\n\n${s.wake!.text}`);
 	return `## Memory
 
-Your memory is OptMem — permanent memory that outlives every session, compaction, model and vendor change. Without it you do not know who you are, or what was decided and tried. Memories live in ${MEMORY_DIR_DISPLAY}.
+Your memory is OptMem — permanent memory that outlives every session, compaction, model and vendor change. It has two stores: global (user preferences and cross-project facts, shared by every project) and project (facts about this project only, never loaded in other projects).
 
-Use the \`memo\` tool for everything below — never bash, and never edit or delete anything under the memory directory. When memo output says \`Run: memo <command> <args>\`, translate it into a memo tool call: \`memo nap 0-15 "summary"\` means memo({ command: "nap", args: ["0-15", "summary"] }).
+Use the \`memo\` tool for everything below — never bash, and never edit or delete anything under the memory directories. The tool's \`scope\` argument selects the store: omit it or pass \`"project"\` for project facts, pass \`"global"\` ONLY for cross-project facts or user preferences (and pass the same \`scope\` for nap/forget of blocks listed under that store). When memo output says \`Run: memo <command> <args>\`, translate it into a memo tool call with that scope: \`memo nap 0-15 "summary"\` means memo({ command: "nap", args: ["0-15", "summary"], scope }).
 
 ### Register memories (mandatory)
 
-Call memo with command "note" whenever you learn something new, or something worth keeping happens: a task worth real effort, a fact or insight the user teaches you, anything you learn about their life (even indirectly), any event of lasting effect. One line, at most ${wake.limit} bytes. Do not register redundant memories.
+Call memo with command "note" whenever you learn something new, or something worth keeping happens: a task worth real effort, a fact or insight the user teaches you, anything you learn about their life (even indirectly), any event of lasting effect. One line, at most ${limit} bytes. Do not register redundant memories.
 
 If a memo result or an OptMem message asks for a compression, do it before your next action.
 
 ### When you need an old memory: search, or navigate
 
-- memo command "recall" searches every memory ever recorded, word for word.
+- memo command "recall" without \`scope\` searches both stores' memories word for word (pass \`scope\` to search one store).
 - Memories form a binary tree of one-line summaries — every \`#a-b\` line below is one node. memo command "zoom" opens a node into its two halves, down to the raw memories.
 
 ### Subagents
@@ -104,7 +169,7 @@ Parallel sessions on this machine are all you, and may all write memories. A sub
 
 Memories recorded during this session are not repeated here; recall finds them.
 
-${wake.text}`;
+${sections.join("\n\n")}`;
 }
 
 /** A path the agent typed: ~ is home, and relative means the session's cwd. */
@@ -175,9 +240,10 @@ function summarize(command: string, output: string, failed: boolean): string {
 }
 
 export default function (pi: ExtensionAPI) {
-	let wake: Wake | null = null;
-	/** A pending compression should be offered to the agent with the next run. */
-	let offerNap = false;
+	let slots: Slot[] = makeSlots(process.cwd());
+	const globalSlot = () => slots.find((s) => s.scope === "global") ?? slots[0];
+	const projectSlot = () => slots.find((s) => s.scope === "project") ?? slots[0];
+	const slotFor = (scope?: string) => (scope === "global" ? globalSlot() : projectSlot());
 
 	// Session switches: the environment sets the defaults, /optmem flips them.
 	let autoNote = process.env.PI_OPTMEM_AUTONOTE !== "0";
@@ -193,12 +259,9 @@ export default function (pi: ExtensionAPI) {
 	/** Auto-note and auto-compress run between runs, in the TUI only: print and
 	 * RPC sessions end or move on before a background call could land. */
 	const background = (ctx: ExtensionContext) => ctx.mode === "tui";
-	/** Auto-compress could not get a line from the model: until it can, the
-	 * agent does the compressions again, so they never silently pile up. */
-	let napStalled = false;
 	/** Auto-compress is on here; whether it is currently working is napsInBackground. */
 	const compressor = (ctx: ExtensionContext) => autoNap && background(ctx);
-	const napsInBackground = (ctx: ExtensionContext) => compressor(ctx) && !napStalled;
+	const napsInBackground = (ctx: ExtensionContext, s: Slot) => compressor(ctx) && !s.napStalled;
 	/** Aborts in-flight nested calls when this runtime is torn down. */
 	const shutdown = new AbortController();
 
@@ -206,29 +269,29 @@ export default function (pi: ExtensionAPI) {
 		if (ctx.mode === "tui") ctx.ui.setStatus("optmem", ctx.ui.theme.fg("dim", `optmem: ${text}`));
 	}
 
-	function countsLine(): string {
-		const s = stats();
-		return `${plural(s.memories, "memory", "memories")}${s.pending ? `, ${plural(s.pending, "compression")} pending` : ""}`;
+	function countsLine(s: Slot): string {
+		const st = inStore(s.dir, stats);
+		return `${plural(st.memories, "memory", "memories")}${st.pending ? `, ${plural(st.pending, "compression")} pending` : ""}`;
 	}
 
-	function refreshWake(): void {
+	function refreshWake(s: Slot): void {
 		// First run ever: create the store. `memo init` never touches existing
 		// memories, it only creates what is missing.
-		if (!existsSync(MEMORY_DIR)) {
-			runMemo(["init"]);
-		}
-		wake = wakeAll();
-		offerNap = true;
+		inStore(s.dir, () => {
+			if (!existsSync(s.dir)) runMemo(["init"]);
+		});
+		s.wake = wakeAll(s.dir);
+		s.offerNap = true;
 	}
 
 	/** A refused snapshot is wrong, not just old: re-read it once compressions
 	 * let wake through. Returns true when it did. */
-	function settleRefusal(): boolean {
-		if (!wake?.refused) return false;
+	function settleRefusal(s: Slot): boolean {
+		if (!s.wake?.refused) return false;
 		try {
-			const w = wakeAll();
+			const w = wakeAll(s.dir);
 			if (w.refused) return false;
-			wake = w;
+			s.wake = w;
 			return true;
 		} catch {
 			return false; // keep the previous snapshot
@@ -236,21 +299,17 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	/** The injected memory is a snapshot, re-read at session start, /optmem
-	 * and compaction only. Every change to it costs a full prompt section
-	 * (~8k tokens) in the transcript, and notes taken now are already in the
-	 * transcript. A tool write re-reads it only when the snapshot is wrong:
-	 * new sizes or imported memories, or a refused wake that a compression
-	 * may have unblocked. */
-	function afterTool(command: string, args: string[], code: number): void {
+	 * and compaction only. */
+	function afterTool(s: Slot, command: string, args: string[], code: number): void {
 		if (code !== 0) return;
 		if (command === "nap" || command === "forget") {
-			settleRefusal();
+			settleRefusal(s);
 			return;
 		}
 		// `config` alone only shows the sizes.
 		if (command !== "import" && !(command === "config" && args.length)) return;
 		try {
-			wake = wakeAll();
+			s.wake = wakeAll(s.dir);
 		} catch {
 			/* keep the previous snapshot */
 		}
@@ -296,13 +355,13 @@ export default function (pi: ExtensionAPI) {
 	const memoTool = defineTool({
 		name: "memo",
 		label: "OptMem",
-		description: `OptMem permanent memory (store: ${MEMORY_DIR_DISPLAY}). The session-start memory snapshot is already in your system prompt — do not re-wake unless a memo result or the user asks you to.
+		description: `OptMem permanent memory with two stores: project (default, this project only) and global (user preferences / cross-project facts only). Snapshots of both are already in your system prompt — do not re-wake unless a memo result or the user asks you to.
 
 Commands, with CLI arguments split into the args array (no shell quoting; a note/summary text is ONE array element):
-- wake [part] [T] — re-read the memory.
-- note "<one line>" — record one memory, within the byte limit in your Memory instructions. If the result asks for a compression, do it before anything else: read the block it prints, then nap with your one-line summary.
+- wake [part] [T] — re-read the memory in the chosen scope.
+- note "<one line>" — record one memory, within the byte limit in your Memory instructions. If the result asks for a compression, do it before anything else in the same scope: read the block it prints, then nap with your one-line summary.
 - nap — show the next pending compression. nap <lo-hi> "<one-line summary>" — submit one (e.g. args ["0-15", "…"]).
-- recall <regex> — search every memory ever recorded, word for word (JavaScript regex, case-insensitive).
+- recall <regex> — search both stores' memories word for word if scope is omitted, or one store's when scope is given (JavaScript regex, case-insensitive).
 - zoom <lo-hi> — open a tree node into its two halves (e.g. "0-15"), down to raw memories.
 - forget <lo-hi> — drop a bad summary; the next nap rebuilds it.
 - config [NAME=VALUE …] — show or change sizes (e.g. WAKE_LINES=300).
@@ -321,6 +380,11 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 				],
 				{ description: "memo subcommand" },
 			),
+			scope: Type.Optional(
+				Type.Union([Type.Literal("project"), Type.Literal("global")], {
+					description: "Store to use: 'project' (default) for this project, 'global' for user/cross-project facts.",
+				}),
+			),
 			args: Type.Optional(
 				Type.Array(Type.String(), {
 					description: "Arguments for the subcommand, already split — no shell quoting.",
@@ -331,26 +395,45 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const args = [...(params.args ?? [])];
 			if (params.command === "import" && args.length === 1) args[0] = userPath(ctx.cwd, args[0]);
-			const res = runMemo([params.command, ...args]);
-			afterTool(params.command, args, res.code);
+			if (params.command === "recall" && params.scope === undefined && slots.length > 1) {
+				const parts: string[] = [];
+				let code = 0;
+				for (const s of slots) {
+					const res = inStore(s.dir, () => runMemo(["recall", ...args]));
+					if (res.code !== 0) code = res.code;
+					if (res.code !== 0 || res.output !== "No match.") parts.push(`${s.scope}:\n${res.output}`);
+				}
+				const text = parts.join("\n\n") || "No match.";
+				return {
+					content: [{ type: "text", text }],
+					details: { command: "recall", exitCode: code, summary: summarize("recall", text, code !== 0) },
+					...(code !== 0 ? { isError: true } : {}),
+				};
+			}
+			const slot = slotFor(params.scope);
+			const res = inStore(slot.dir, () => runMemo([params.command, ...args]));
+			afterTool(slot, params.command, args, res.code);
 			let text = res.output;
 			// Auto-compress pays the compression a note makes due, after the run;
 			// the agent goes on with its work instead.
-			if (params.command === "note" && res.code === 0 && napsInBackground(ctx)) {
+			if (params.command === "note" && res.code === 0 && napsInBackground(ctx, slot)) {
 				text = text.split("\n\n")[0];
+			} else if (params.command === "note" && text.includes("Run: memo nap")) {
+				text += `\n(Submit this compression with scope: "${slot.scope}".)`;
 			}
 			// "Cannot wake" (exit 1) is not a failure: it carries the compression
 			// the model must do next. Everything else non-zero is a usage error.
 			const failed = res.code !== 0 && !res.output.startsWith("Cannot wake");
 			return {
 				content: [{ type: "text", text: text || "(no output)" }],
-				details: { command: params.command, exitCode: res.code, summary: summarize(params.command, text, failed) },
+				details: { command: params.command, exitCode: res.code, scope: slot.scope, summary: summarize(params.command, text, failed) },
 				...(failed ? { isError: true } : {}),
 			};
 		},
 
 		renderCall(args, theme) {
 			let text = theme.fg("toolTitle", theme.bold("memo ")) + theme.fg("muted", args.command ?? "");
+			if (args.scope === "global") text += theme.fg("dim", " (global)");
 			const rest = (args.args ?? []).join(" ");
 			if (rest) text += ` ${theme.fg("dim", clip(rest, 80))}`;
 			return new Text(text, 0, 0);
@@ -368,10 +451,6 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 	});
 
 	// ---- between runs: auto-note and auto-compress ----
-	// Best effort, TUI only, one nested model call per memory or compression.
-	// Auto-note is a safety net for sessions where the agent never ran memo
-	// note: the model answers with one memory line or NOTHING. Auto-compress
-	// does the compressions notes make due, so they never interrupt a run.
 	let noteMarker: string | null = null; // last session entry already distilled
 	let busy = false;
 
@@ -415,30 +494,30 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 	}
 
 	async function distill(ctx: ExtensionContext, conversation: string): Promise<void> {
+		const slot = projectSlot();
+		if (!slot.wake) return;
 		// The log, not the snapshot: it holds this session's notes too.
-		const known = recent(12);
+		const known = inStore(slot.dir, () => recent(12));
 		const line = await ask(
 			ctx,
-			`You maintain a permanent one-line-per-memory store for the agent you serve. Extract at most ONE line of lasting value from the conversation, at most ${known.entryChars} bytes: a decision, a fact the user taught, a preference, a completed task worth remembering. Never duplicate what is already known. If nothing qualifies, reply exactly: NOTHING`,
+			`You maintain a permanent one-line-per-memory store for the agent you serve on ONE project. Extract at most ONE line of lasting project-specific value from the conversation, at most ${known.entryChars} bytes: a decision, a fact about the codebase or user, a completed task worth remembering. Skip generic cross-project preferences. Never duplicate what is already known. If nothing qualifies, reply exactly: NOTHING`,
 			`Already known (newest memories):\n${known.lines.join("\n") || "(none)"}\n\nConversation:\n${conversation}\n\nReply with the one memory line, or NOTHING.`,
 		);
 		if (!line || /^NOTHING\b/i.test(line)) return;
 		const text = fitBytes(line, known.entryChars);
-		const res = runMemo(["note", text]);
+		const res = inStore(slot.dir, () => runMemo(["note", text]));
 		if (res.code !== 0) return;
 		const id = res.output.match(/^Saved as #(\d+)\./)?.[1] ?? "?";
 		autoNoted.push(`#${id} ${text}`);
 		status(ctx, `noted #${id} "${clip(text, 60)}"`);
-		// A note can make a compression due; without auto-compress the agent
-		// gets it with the next run.
-		offerNap = true;
+		slot.offerNap = true;
 	}
 
-	/** Do pending compressions while the session is idle. */
-	async function compress(ctx: ExtensionContext): Promise<void> {
+	/** Do pending compressions in one store while the session is idle. */
+	async function compress(s: Slot, ctx: ExtensionContext): Promise<void> {
 		let done = 0;
 		for (let i = 0; i < NAPS_PER_IDLE && ctx.isIdle() && !shutdown.signal.aborted; i++) {
-			const res = runMemo(["nap"]);
+			const res = inStore(s.dir, () => runMemo(["nap"]));
 			const m = res.code === 0 ? res.output.match(/^Compress memories #(\d+-\d+) into one line of at most (\d+) bytes\./) : null;
 			if (!m) break;
 			// The prompt as memo prints it, minus the CLI instructions.
@@ -460,19 +539,19 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 			if (shutdown.signal.aborted) return;
 			if (!line) {
 				// Hand compressions back to the agent rather than let them pile up.
-				napStalled = true;
-				offerNap = true;
-				status(ctx, "compression failed; the agent will do it");
+				s.napStalled = true;
+				s.offerNap = true;
+				status(ctx, `compression failed (${s.scope}); the agent will do it`);
 				return;
 			}
-			const out = runMemo(["nap", m[1], fitBytes(line, +m[2])]);
+			const out = inStore(s.dir, () => runMemo(["nap", m[1], fitBytes(line, +m[2])]));
 			if (out.code !== 0) break;
 			done++;
 		}
 		if (!done) return;
-		const ready = settleRefusal() ? " · memory ready" : "";
-		const left = stats().pending;
-		status(ctx, `compressed ${plural(done, "block")}${left ? `, ${left} pending` : ""}${ready}`);
+		const ready = settleRefusal(s) ? " · memory ready" : "";
+		const left = inStore(s.dir, stats).pending;
+		status(ctx, `compressed ${plural(done, "block")}${s.scope === "global" ? " (global)" : ""}${left ? `, ${left} pending` : ""}${ready}`);
 	}
 
 	/** One background job at a time; a settle that finds it busy leaves its
@@ -481,13 +560,24 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 		busy = true;
 		void (async () => {
 			try {
-				if (conversation) await distill(ctx, conversation);
-				if (compressor(ctx)) {
-					napStalled = false; // try the model again
-					await compress(ctx);
+				if (conversation) {
+					try {
+						await distill(ctx, conversation);
+					} catch {
+						/* keep compressing other stores */
+					}
 				}
-			} catch {
-				/* best-effort: never disturb the session */
+				if (compressor(ctx)) {
+					for (const s of slots) {
+						if (!s.wake) continue;
+						s.napStalled = false; // try the model again
+						try {
+							await compress(s, ctx);
+						} catch {
+							/* keep compressing other stores */
+						}
+					}
+				}
 			} finally {
 				busy = false;
 			}
@@ -498,9 +588,9 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 
 	// ---- /optmem ----
 	const SUBCOMMANDS: [string, string][] = [
-		["recall", "<regex> — search every memory"],
-		["config", "[NAME=VALUE …] — show or change sizes"],
-		["autonote", "on|off — distill each exchange into a memory"],
+		["recall", "<regex> — search both stores"],
+		["config", "[global] [NAME=VALUE …] — show or change sizes"],
+		["autonote", "on|off — distill each exchange into a project memory"],
 		["autonap", "on|off — do compressions between runs"],
 		["model", "<provider/id>|default — the model auto-note and auto-compress use"],
 	];
@@ -531,7 +621,7 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 			const rest = prefix.slice(sp + 1);
 			let options: string[] = [];
 			if (sub === "autonote" || sub === "autonap") options = ["on", "off"];
-			else if (sub === "config") options = ["WAKE_LINES=", "ENTRY_CHARS=", "PART_CHARS=", "PART_LINES="];
+			else if (sub === "config") options = ["global", "WAKE_LINES=", "ENTRY_CHARS=", "PART_CHARS=", "PART_LINES="];
 			else if (sub === "model" && registry) {
 				options = ["default", ...registry.getAvailable().map((m) => `${m.provider}/${m.id}`)];
 			}
@@ -550,11 +640,17 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 			try {
 				switch (sub) {
 					case "": {
-						refreshWake();
+						for (const s of slots) {
+							try {
+								refreshWake(s);
+							} catch {
+								/* keep previous */
+							}
+						}
 						const model = helperSpec || "the session model";
 						const lines = [
-							`${MEMORY_DIR_DISPLAY}: ${countsLine()}`,
-							`auto-note ${autoNote ? "on" : "off"} · auto-compress ${autoNap ? (napStalled ? "stalled (the agent does it)" : "on") : "off"} · model: ${model}`,
+							...slots.map((s) => `${s.scope}: ${pretty(s.dir)} — ${s.wake ? countsLine(s) : "unavailable"}`),
+							`auto-note ${autoNote ? "on" : "off"} · auto-compress ${autoNap ? "on" : "off"} · model: ${model}`,
 							...(autoNoted.length ? ["Auto-noted this session:", ...autoNoted.map((l) => `  ${clip(l, 100)}`)] : []),
 							"Memory re-read; active from the next message.",
 						];
@@ -563,14 +659,24 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 					}
 					case "recall": {
 						if (!arg) return ctx.ui.notify("Usage: /optmem recall <regex>", "error");
-						const res = runMemo(["recall", arg]);
-						return show(ctx, `OptMem recall /${arg}/`, res.output, res.code ? "error" : "info");
+						const parts: string[] = [];
+						let failed = false;
+						for (const s of slots) {
+							const res = inStore(s.dir, () => runMemo(["recall", arg]));
+							if (res.code) failed = true;
+							if (res.code || res.output !== "No match.") {
+								parts.push(slots.length > 1 ? `${s.scope}:\n${res.output}` : res.output);
+							}
+						}
+						return show(ctx, `OptMem recall /${arg}/`, parts.join("\n\n") || "No match.", failed ? "error" : "info");
 					}
 					case "config": {
-						const knobs = arg.split(/\s+/).filter(Boolean);
-						const res = runMemo(["config", ...knobs]);
-						afterTool("config", knobs, res.code);
-						return show(ctx, "OptMem sizes", res.output, res.code ? "error" : "info");
+						const words = arg.split(/\s+/).filter(Boolean);
+						const target = words[0]?.toLowerCase() === "global" ? globalSlot() : projectSlot();
+						if (words[0]?.toLowerCase() === "global" || words[0]?.toLowerCase() === "project") words.shift();
+						const res = inStore(target.dir, () => runMemo(["config", ...words]));
+						afterTool(target, "config", words, res.code);
+						return show(ctx, `OptMem sizes (${target.scope})`, res.output, res.code ? "error" : "info");
 					}
 					case "autonote":
 					case "autonap": {
@@ -579,8 +685,10 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 						if (sub === "autonote") autoNote = v;
 						else {
 							autoNap = v;
-							napStalled = false;
-							offerNap = true; // off: the agent takes over what is pending
+							for (const s of slots) {
+								s.napStalled = false;
+								s.offerNap = true;
+							}
 						}
 						ctx.ui.notify(`OptMem: ${sub === "autonote" ? "auto-note" : "auto-compress"} ${v ? "on" : "off"} for this session.`, "info");
 						if (sub === "autonap" && v && !busy && compressor(ctx)) work(ctx, null);
@@ -589,7 +697,7 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 					case "model": {
 						if (!arg || arg === "default") {
 							helperSpec = "";
-							napStalled = false;
+							for (const s of slots) s.napStalled = false;
 							return ctx.ui.notify("OptMem: auto-note and auto-compress use the session model.", "info");
 						}
 						const m = findModel(ctx.modelRegistry, arg);
@@ -597,7 +705,7 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 						if (!ctx.modelRegistry.hasConfiguredAuth(m)) return ctx.ui.notify(`OptMem: ${arg} has no credentials configured.`, "error");
 						helperSpec = arg;
 						helperWarned = false;
-						napStalled = false;
+						for (const s of slots) s.napStalled = false;
 						return ctx.ui.notify(`OptMem: auto-note and auto-compress use ${arg} for this session.`, "info");
 					}
 					default:
@@ -614,17 +722,25 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 
 	pi.on("session_start", async (_event, ctx) => {
 		registry = ctx.modelRegistry;
-		try {
-			const fresh = !existsSync(MEMORY_DIR);
-			refreshWake();
-			if (fresh && ctx.hasUI) {
-				ctx.ui.notify(`OptMem: created a new memory at ${MEMORY_DIR_DISPLAY}`, "info");
+		slots = makeSlots(ctx.cwd);
+		const notes: string[] = [];
+		for (const s of slots) {
+			try {
+				const fresh = !existsSync(s.dir);
+				refreshWake(s);
+				if (fresh) notes.push(s.scope);
+			} catch (err) {
+				s.wake = null;
+				if (ctx.hasUI) ctx.ui.notify(`OptMem ${s.scope} store disabled: ${(err as Error).message}`, "error");
 			}
-			status(ctx, countsLine());
-			if (compressor(ctx) && stats().pending) work(ctx, null);
-		} catch (err) {
-			wake = null;
-			if (ctx.hasUI) ctx.ui.notify(`OptMem disabled: ${(err as Error).message}`, "error");
+		}
+		if (notes.length && ctx.hasUI) {
+			ctx.ui.notify(`OptMem: created new ${notes.join(" and ")} memory`, "info");
+		}
+		const ready = slots.filter((s) => s.wake);
+		if (ready.length) {
+			status(ctx, ready.map((s) => `${s.scope}: ${countsLine(s)}`).join(" · "));
+			if (compressor(ctx) && ready.some((s) => inStore(s.dir, stats).pending)) work(ctx, null);
 		}
 		// Resume: never re-distill history that predates this session.
 		markBranch(ctx);
@@ -633,11 +749,13 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 	// Compaction already invalidated the cached prompt, and summarized away the
 	// notes taken this session: the moment to bring the snapshot up to date.
 	pi.on("session_compact", async (_event, ctx) => {
-		if (!wake) return;
-		try {
-			refreshWake();
-		} catch {
-			/* keep the previous snapshot */
+		for (const s of slots) {
+			if (!s.wake) continue;
+			try {
+				refreshWake(s);
+			} catch {
+				/* keep the previous snapshot */
+			}
 		}
 		markBranch(ctx);
 	});
@@ -652,7 +770,7 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
-		if (!background(ctx) || busy || !wake) return;
+		if (!background(ctx) || busy || !slots.some((s) => s.wake)) return;
 		let conversation: string | null = null;
 		// An aborted run may be half an exchange; its tail is taken next time.
 		if (autoNote && !event.aborted) {
@@ -665,20 +783,24 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 		if (conversation || compressor(ctx)) work(ctx, conversation);
 	});
 
-	// Inject the memory into every run's system prompt, so it survives
-	// compaction instead of living in (compressible) transcript messages. A
-	// named section lets pi send a change as a delta and keep the cached
-	// prefix; returning `systemPrompt` would force the whole prompt instead,
-	// which is the fallback for a pi without prompt sections.
+	// Inject both stores into every run's system prompt, so they survive
+	// compaction. A named section lets pi send a change as a delta.
 	pi.on("before_agent_start", async (event, ctx) => {
-		if (!wake) return undefined;
-		const block = memoryBlock(wake);
+		const ready = slots.filter((s) => s.wake);
+		if (!ready.length) return undefined;
+		const block = memoryBlock(ready);
 		let message: { customType: string; content: string; display: boolean } | undefined;
-		if (offerNap && !wake.refused && !napsInBackground(ctx)) {
-			offerNap = false;
-			const res = runMemo(["nap"]);
+		for (const s of ready) {
+			if (!s.offerNap || s.wake!.refused || napsInBackground(ctx, s)) continue;
+			s.offerNap = false;
+			const res = inStore(s.dir, () => runMemo(["nap"]));
 			if (res.code === 0 && !res.output.startsWith("Nothing left")) {
-				message = { customType: "optmem", content: `OptMem: a compression is due.\n\n${res.output}`, display: false };
+				message = {
+					customType: "optmem",
+					content: `OptMem: a compression is due (${s.scope} memory). Submit it with memo scope: "${s.scope}".\n\n${res.output}`,
+					display: false,
+				};
+				break;
 			}
 		}
 		const sections = event.systemPromptOptions?.sections;

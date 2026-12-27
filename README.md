@@ -12,12 +12,17 @@ pi -e npm:@krzyzanowskim/pi-optmem                  # try once without installin
 
 ## What it does
 
-At session start it runs `memo wake` and puts your memory into the system prompt of every run, so it survives compaction. The snapshot stays fixed for the session (so the prompt cache holds) and is re-read after compaction or with `/optmem`; notes taken mid-session are in the transcript meanwhile. It registers a `memo` tool the agent uses instead of bash: `wake`, `note`, `nap`, `recall`, `zoom`, `forget`, `config`, `import`. Each call is drawn as one line (`noted #41`, `compressed 0-15`); expand it for the full output.
+It keeps two stores so unrelated projects don't mix:
+
+- **Global** (`~/.optmem/memory`, or `$MEMORY_DIR` if set): user preferences and cross-project facts, injected in every project.
+- **Project** (`~/.optmem/projects/<slug>-<hash>`): scoped to the nearest git root above the session cwd (or cwd itself outside git), injected only in that project.
+
+At session start it runs `memo wake` on both stores and puts both snapshots into the system prompt of every run, so they survive compaction. Snapshots stay fixed for the session (so the prompt cache holds) and are re-read after compaction or with `/optmem`; notes taken mid-session are in the transcript meanwhile. It registers a `memo` tool the agent uses instead of bash: `wake`, `note`, `nap`, `recall`, `zoom`, `forget`, `config`, `import`, with an optional `scope` (`"project"` default, or `"global"`). Each call is drawn as one line (`noted #41`, `compressed 0-15`); expand it for the full output.
 
 In the interactive TUI, the extension also works between runs, with a nested model call:
 
-- **Auto-note**: after each settled exchange it may save one more memory line. The log is append-only, so each one shows in the status line (`optmem: noted #412 "…"`) and in `/optmem`.
-- **Auto-compress**: it does the compressions that notes make due, up to 32 per idle stretch, pausing when you start a run. The agent is no longer interrupted for them, unless the model call fails; then the agent does them until the next attempt succeeds. In print and RPC modes the agent does them, as upstream intends.
+- **Auto-note**: after each settled exchange it may save one more memory line into the project store. The log is append-only, so each one shows in the status line (`optmem: noted #412 "…"`) and in `/optmem`.
+- **Auto-compress**: it does the compressions notes make due in both stores, up to 32 per store per idle stretch, pausing when you start a run. The agent is no longer interrupted for them, unless the model call fails; then the agent does them until the next attempt succeeds. In print and RPC modes the agent does them, as upstream intends.
 
 ## Settings
 
@@ -29,9 +34,9 @@ In the interactive TUI, the extension also works between runs, with a nested mod
 
 Environment variables set the defaults; `/optmem` switches last for the session. A small, cheap model is enough for both jobs.
 
-`/optmem` alone shows the store, its size, the switches and this session's auto-notes, and re-reads the memory. `/optmem recall <regex>` searches it. `/optmem config WAKE_LINES=300` grows the session-start read; 96 lines is about 8k tokens, and every line goes into every prompt.
+`/optmem` alone shows both stores, their sizes, the switches and this session's auto-notes, and re-reads the memory. `/optmem recall <regex>` searches both stores. `/optmem config WAKE_LINES=300` changes sizes on the project store (`/optmem config global WAKE_LINES=300` for the global store); 96 lines is about 8k tokens, and every line goes into every prompt.
 
-The store is created on first use at `~/.optmem/memory`, or `$MEMORY_DIR` if set.
+Both stores are created on first use.
 
 ## The port
 
@@ -43,7 +48,7 @@ The store is created on first use at `~/.optmem/memory`, or `$MEMORY_DIR` if set
 
 Standalone: `node memo.ts wake`. That needs Node 22.18+ or 23.6+ to run TypeScript directly (22.6–22.17: add `--experimental-strip-types`).
 
-Don't edit anything under the memory directory; `memo` manages it. Parallel Pi sessions share one memory; subagents must not run `memo` (the injected instructions already say so).
+Don't edit anything under the memory directories; `memo` manages them. Parallel Pi sessions in the same project share that project's store (and the global store); subagents must not run `memo` (the injected instructions already say so).
 
 ## License
 

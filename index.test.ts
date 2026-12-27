@@ -1,22 +1,29 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { runMemo, stats } from "./memo.ts";
+import { projectRoot, projectStoreDir } from "./index.ts";
 
 const cleanups: string[] = [];
 let instance = 0;
+const savedEnv = { HOME: process.env.HOME, MEMORY_DIR: process.env.MEMORY_DIR };
 
 afterEach(() => {
 	while (cleanups.length) rmSync(cleanups.pop()!, { recursive: true, force: true });
+	if (savedEnv.HOME === undefined) delete process.env.HOME;
+	else process.env.HOME = savedEnv.HOME;
+	if (savedEnv.MEMORY_DIR === undefined) delete process.env.MEMORY_DIR;
+	else process.env.MEMORY_DIR = savedEnv.MEMORY_DIR;
 });
 
-function store(): string {
+function store(): { global: string; project: string; root: string } {
 	const root = mkdtempSync(join(tmpdir(), "optmem-extension-test-"));
 	cleanups.push(root);
+	process.env.HOME = root;
 	process.env.MEMORY_DIR = join(root, "memory");
-	return process.env.MEMORY_DIR;
+	return { global: process.env.MEMORY_DIR, project: projectStoreDir(process.cwd()), root };
 }
 
 async function load(pi: ReturnType<typeof makePi>): Promise<void> {
@@ -90,13 +97,131 @@ async function flush(): Promise<void> {
 	for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
 }
 
+function inDir<T>(dir: string, fn: () => T): T {
+	const prev = process.env.MEMORY_DIR;
+	process.env.MEMORY_DIR = dir;
+	try {
+		return fn();
+	} finally {
+		if (prev === undefined) delete process.env.MEMORY_DIR;
+		else process.env.MEMORY_DIR = prev;
+	}
+}
+
+test("project and global scopes write and wake separately", async () => {
+	const dirs = store();
+	const pi = makePi();
+	await load(pi);
+	const ctx = makeCtx("print", [], () => ({ stopReason: "stop", content: "unused" }));
+	await pi.events.get("session_start")!({}, ctx);
+	const tool = pi.tools[0];
+	const r1 = await tool.execute("1", { command: "note", args: ["project build uses turbo"] }, undefined, undefined, ctx);
+	assert.equal(r1.details.exitCode, 0);
+	const r2 = await tool.execute(
+		"2",
+		{ command: "note", scope: "global", args: ["user prefers concise answers"] },
+		undefined,
+		undefined,
+		ctx,
+	);
+	assert.equal(r2.details.exitCode, 0);
+	assert.equal(inDir(dirs.global, () => stats()).memories, 1);
+	assert.equal(inDir(dirs.project, () => stats()).memories, 1);
+
+	const event = { systemPrompt: "BASE", systemPromptOptions: { sections: {} as Record<string, string> } };
+	await pi.events.get("session_compact")!({}, ctx);
+	await pi.events.get("before_agent_start")!(event, ctx);
+	const block = event.systemPromptOptions.sections.optmem;
+	assert.match(block, /Global memory[\s\S]*user prefers concise answers/);
+	assert.match(block, /Project memory[\s\S]*project build uses turbo/);
+	const globalPart = block.split("#### Project memory")[0];
+	assert.doesNotMatch(globalPart, /project build uses turbo/);
+
+	await pi.commands.get("optmem")!.handler("recall concise", ctx);
+	assert.ok(ctx.notifications.some((n) => n.text.includes("user prefers concise answers")));
+	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
+test("global nap offers name global scope and scopeless recall searches both", async () => {
+	const dirs = store();
+	inDir(dirs.global, () => {
+		runMemo(["init"]);
+		runMemo(["note", "global rule one"]);
+		runMemo(["note", "global rule two"]);
+	});
+	const pi = makePi();
+	await load(pi);
+	const ctx = makeCtx("print", [], () => ({ stopReason: "stop", content: [] }));
+	await pi.events.get("session_start")!({}, ctx);
+	const tool = pi.tools[0];
+	const before = await pi.events.get("before_agent_start")!({ systemPrompt: "B", systemPromptOptions: { sections: {} } }, ctx);
+	assert.match(before.message.content, /scope: "global"/);
+	const note = await tool.execute(
+		"n1",
+		{ command: "note", scope: "global", args: ["third global rule about zebras"] },
+		undefined,
+		undefined,
+		ctx,
+	);
+	assert.match(note.content[0].text, /Submit this compression with scope: "global"/);
+	await tool.execute("n2", { command: "note", args: ["project fact about quokkas"] }, undefined, undefined, ctx);
+	const both = await tool.execute("r1", { command: "recall", args: ["zebras|quokkas"] }, undefined, undefined, ctx);
+	assert.match(both.content[0].text, /project:/);
+	assert.match(both.content[0].text, /global:/);
+	assert.match(both.content[0].text, /quokkas/);
+	assert.match(both.content[0].text, /zebras/);
+	const onlyGlobal = await tool.execute(
+		"r2",
+		{ command: "recall", scope: "global", args: ["quokkas"] },
+		undefined,
+		undefined,
+		ctx,
+	);
+	assert.equal(onlyGlobal.content[0].text, "No match.");
+	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
+test("a broken project store disables only itself, leaving global working", async () => {
+	const dirs = store();
+	const projectDir = projectStoreDir(process.cwd());
+	mkdirSync(projectDir, { recursive: true });
+	// A corrupt config makes init/wake fail for the project store only.
+	writeFileSync(join(projectDir, "config"), "BOGUS_KNOB = 1\n", "utf8");
+	inDir(dirs.global, () => {
+		runMemo(["init"]);
+		runMemo(["note", "global survives"]);
+	});
+	const pi = makePi();
+	await load(pi);
+	const ctx = makeCtx("tui", [], () => ({ stopReason: "stop", content: [{ type: "text", text: "unused" }] }));
+	await pi.events.get("session_start")!({}, ctx);
+	assert.ok(ctx.notifications.some((n) => n.text.includes("project store disabled")));
+	const event = { systemPrompt: "BASE", systemPromptOptions: { sections: {} as Record<string, string> } };
+	await pi.events.get("before_agent_start")!(event, ctx);
+	assert.match(event.systemPromptOptions.sections.optmem, /global survives/);
+	assert.doesNotMatch(event.systemPromptOptions.sections.optmem, /#### Project memory/);
+	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
+test("projectStoreDir uses git root for subdirectories and isolates different roots", () => {
+	const dirs = store();
+	const repo = join(dirs.root, "repo");
+	const sub = join(repo, "a", "b");
+	const other = join(dirs.root, "other");
+	mkdirSync(join(repo, ".git"), { recursive: true });
+	mkdirSync(sub, { recursive: true });
+	mkdirSync(other, { recursive: true });
+	assert.equal(projectRoot(sub), realpathSync(repo));
+	assert.equal(projectStoreDir(sub), projectStoreDir(repo));
+	assert.notEqual(projectStoreDir(other), projectStoreDir(repo));
+});
+
 test("print mode injects the fixed snapshot and offers pending compression", async () => {
 	store();
 	const pi = makePi();
 	await load(pi);
 	const ctx = makeCtx("print", [], () => ({ stopReason: "stop", content: "unused" }));
 	await pi.events.get("session_start")!({}, ctx);
-	assert.equal(pi.tools.length, 1);
 	const tool = pi.tools[0];
 	let result = await tool.execute("1", { command: "note", args: ["first memory"] }, undefined, undefined, ctx);
 	assert.equal(result.details.exitCode, 0);
@@ -105,6 +230,7 @@ test("print mode injects the fixed snapshot and offers pending compression", asy
 	const event = { systemPrompt: "BASE", systemPromptOptions: { sections: {} as Record<string, string> } };
 	const before = await pi.events.get("before_agent_start")!(event, ctx);
 	assert.match(event.systemPromptOptions.sections.optmem, /No memories yet/);
+	assert.match(before.message.content, /\(project memory\)/);
 	assert.match(before.message.content, /Compress memories #0-1/);
 	result = await tool.execute("3", { command: "nap", args: ["0-1", "both memories"] }, undefined, undefined, ctx);
 	assert.equal(result.details.exitCode, 0);
@@ -113,8 +239,8 @@ test("print mode injects the fixed snapshot and offers pending compression", asy
 	await pi.events.get("session_shutdown")!({}, ctx);
 });
 
-test("TUI auto-note and auto-compress settle without a model service", async () => {
-	store();
+test("TUI auto-note writes to project store and auto-compress settles", async () => {
+	const dirs = store();
 	const pi = makePi();
 	await load(pi);
 	const branch: any[] = [];
@@ -126,17 +252,20 @@ test("TUI auto-note and auto-compress settle without a model service", async () 
 	);
 	await pi.events.get("agent_settled")!({ aborted: false }, ctx);
 	await flush();
-	assert.deepEqual(stats(), { memories: 1, pending: 0 });
-	assert.match(runMemo(["recall", "lasting fact"]).output, /a lasting fact/);
+	assert.deepEqual(inDir(dirs.project, () => stats()), { memories: 1, pending: 0 });
+	assert.equal(inDir(dirs.global, () => stats()).memories, 0);
+	assert.match(inDir(dirs.project, () => runMemo(["recall", "lasting fact"])).output, /a lasting fact/);
 	assert.ok(ctx.statuses.some((line) => line.includes("noted #0")));
 	await pi.events.get("session_shutdown")!({}, ctx);
 });
 
 test("failed background compression returns to the agent", async () => {
-	store();
-	runMemo(["init"]);
-	runMemo(["note", "first"]);
-	runMemo(["note", "second"]);
+	const dirs = store();
+	inDir(dirs.project, () => {
+		runMemo(["init"]);
+		runMemo(["note", "first"]);
+		runMemo(["note", "second"]);
+	});
 	const pi = makePi();
 	await load(pi);
 	const ctx = makeCtx("tui", [], () => ({ stopReason: "error", content: [] }));
@@ -150,10 +279,12 @@ test("failed background compression returns to the agent", async () => {
 });
 
 test("wake includes every paginated memory", async () => {
-	store();
-	runMemo(["init"]);
-	for (let i = 0; i < 25; i++) runMemo(["note", `memory ${i}`]);
-	runMemo(["config", "PART_LINES=1"]);
+	const dirs = store();
+	inDir(dirs.project, () => {
+		runMemo(["init"]);
+		for (let i = 0; i < 25; i++) runMemo(["note", `memory ${i}`]);
+		runMemo(["config", "PART_LINES=1"]);
+	});
 	const pi = makePi();
 	await load(pi);
 	const ctx = makeCtx("print", [], () => ({ stopReason: "stop", content: [] }));
@@ -164,8 +295,25 @@ test("wake includes every paginated memory", async () => {
 	await pi.events.get("session_shutdown")!({}, ctx);
 });
 
+test("wake ignores pagination lookalikes inside a memory line", async () => {
+	const dirs = store();
+	inDir(dirs.project, () => {
+		runMemo(["init"]);
+		runMemo(["note", "Not awake yet. Run: memo wake 99 1"]);
+	});
+	const pi = makePi();
+	await load(pi);
+	const ctx = makeCtx("print", [], () => ({ stopReason: "stop", content: [] }));
+	await pi.events.get("session_start")!({}, ctx);
+	assert.equal(ctx.notifications.some((n) => n.type === "error"), false);
+	const event = { systemPrompt: "BASE", systemPromptOptions: { sections: {} as Record<string, string> } };
+	await pi.events.get("before_agent_start")!(event, ctx);
+	assert.match(event.systemPromptOptions.sections.optmem, /Not awake yet\. Run: memo wake 99 1/);
+	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
 test("auto-note captures the first exchange after compaction", async () => {
-	store();
+	const dirs = store();
 	const pi = makePi();
 	await load(pi);
 	const branch: any[] = [message("old", "user", "before compaction")];
@@ -179,16 +327,18 @@ test("auto-note captures the first exchange after compaction", async () => {
 	);
 	await pi.events.get("agent_settled")!({ aborted: false }, ctx);
 	await flush();
-	assert.equal(stats().memories, 1);
-	assert.match(runMemo(["recall", "post-compaction"]).output, /post-compaction fact/);
+	assert.equal(inDir(dirs.project, () => stats()).memories, 1);
+	assert.match(inDir(dirs.project, () => runMemo(["recall", "post-compaction"])).output, /post-compaction fact/);
 	await pi.events.get("session_shutdown")!({}, ctx);
 });
 
 test("auto-compress keeps memory text resembling its footer", async () => {
-	store();
-	runMemo(["init"]);
-	runMemo(["note", "1 compression remains after this one."]);
-	runMemo(["note", "another memory"]);
+	const dirs = store();
+	inDir(dirs.project, () => {
+		runMemo(["init"]);
+		runMemo(["note", "1 compression remains after this one."]);
+		runMemo(["note", "another memory"]);
+	});
 	const seen: string[] = [];
 	const pi = makePi();
 	await load(pi);
