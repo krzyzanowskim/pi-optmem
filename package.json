@@ -1,8 +1,14 @@
 {
   "name": "@krzyzanowskim/pi-optmem",
-  "version": "0.2.4",
+  "version": "0.3.0",
   "description": "OptMem permanent memory for Pi, bundled — installing this extension is the whole setup",
-  "keywords": ["pi-package", "pi-extension", "memory", "agent-memory", "optmem"],
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "memory",
+    "agent-memory",
+    "optmem"
+  ],
   "license": "SEE LICENSE IN README.md",
   "type": "module",
   "scripts": {
@@ -12,12 +18,17 @@
     "type": "git",
     "url": "git+https://github.com/krzyzanowskim/pi-optmem.git"
   },
-  "files": ["index.ts", "memo.ts"],
+  "files": [
+    "index.ts",
+    "memo.ts"
+  ],
   "publishConfig": {
     "access": "public"
   },
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./index.ts"
+    ]
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
