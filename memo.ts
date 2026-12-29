@@ -46,7 +46,7 @@ export const ME = "memo";
 /** The sizes a memory may override in its own `config` file. */
 const KNOBS: Record<string, [number, string]> = {
 	WAKE_LINES: [96, "the memory context: how many lines wake prints"],
-	ENTRY_CHARS: [280, "the longest one memory may be, in bytes"],
+	ENTRY_CHARS: [280, "the longest raw memory (and span <= 16 summary) in bytes"],
 	PART_CHARS: [20000, "output paging: largest part, in bytes"],
 	PART_LINES: [500, "output paging: largest part, in lines"],
 };

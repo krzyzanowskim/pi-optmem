@@ -39,7 +39,7 @@ Environment variables set the defaults; `/optmem` overrides them for the session
 
 - `/optmem` shows store sizes, switches, and this session's auto-notes, and re-reads memory.
 - `/optmem recall <regex>` searches both stores.
-- `/optmem config WAKE_LINES=300` sets how many memories `wake` injects (default 96, roughly 8k tokens); add `global` after `config` for the global store.
+- `/optmem config WAKE_LINES=300` sets how many lines `wake` injects (default 96: roughly 5–8k tokens when typical, up to ~12k at 100k memories since older blocks carry larger summaries); add `global` after `config` for the global store.
 
 Both stores are created on first use.
 

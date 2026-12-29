@@ -534,7 +534,7 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 		const model = helperModel(ctx);
 		if (!model) return;
 		const pKnown = pSlot.wake ? inStore(pSlot.dir, () => recent(8)) : { lines: [], entryChars: 280 };
-		const gKnown = gSlot.wake ? inStore(gSlot.dir, () => recent(6)) : { lines: [], entryChars: 280 };
+		const gKnown = gSlot.wake ? inStore(gSlot.dir, () => recent(8)) : { lines: [], entryChars: 280 };
 		const entryChars = pSlot.wake ? pKnown.entryChars : gKnown.entryChars;
 		const msg = await ctx.modelRegistry
 			.streamSimple(
