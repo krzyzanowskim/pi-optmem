@@ -9,7 +9,7 @@
     "agent-memory",
     "optmem"
   ],
-  "license": "SEE LICENSE IN README.md",
+  "license": "SEE LICENSE IN LICENSE",
   "type": "module",
   "scripts": {
     "test": "node --test memo.test.ts index.test.ts"
