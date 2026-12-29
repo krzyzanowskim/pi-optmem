@@ -1,6 +1,6 @@
 # pi-optmem
 
-[OptMem](https://github.com/VictorTaelin/OptMem) permanent memory for Pi. The TypeScript port is bundled, so installing the extension is the whole setup: no `python3`, no `curl | sh`.
+[OptMem](https://github.com/VictorTaelin/OptMem) permanent memory for Pi.
 
 ## Install
 
