@@ -2,9 +2,8 @@
  * pi-optmem — OptMem permanent memory for Pi, bundled.
  *
  * Installing this extension is the whole setup: OptMem ships inside this
- * package (./memo.ts, a dependency-free TypeScript port that is
- * byte-compatible with the Python original) and the memory store
- * self-initializes on first session. No python3, no curl, no PATH edits,
+ * package (./memo.ts, a dependency-free TypeScript port of the Python
+ * original) and the memory store self-initializes on first session. No python3, no curl, no PATH edits,
  * no AGENTS.md block to paste.
  *
  * What it does:
@@ -15,8 +14,8 @@
  * - Registers a `memo` tool with an optional `scope` ("project" default,
  *   or "global") so the agent records/searches/compresses in either store.
  * - In the TUI, between runs: distills each settled exchange into at most
- *   one project memory (auto-note) and does pending compressions in both
- *   stores (auto-compress), with a nested model call.
+ *   one global or project memory (auto-note) and does pending compressions
+ *   in both stores (auto-compress), with a nested model call.
  * - Adds /optmem: status and re-read, recall, config, and the switches for
  *   auto-note, auto-compress and the model they use.
  *
@@ -50,6 +49,8 @@ interface Slot {
 	wake: Wake | null;
 	offerNap: boolean;
 	napStalled: boolean;
+	napFailures: number;
+	napRetryAt: number;
 }
 
 export function projectRoot(cwd: string): string {
@@ -80,16 +81,6 @@ function globalStoreDir(): string {
 	return memoryDir();
 }
 
-/** Route an unscoped note to global only for clear user-preference lines with no project reference. */
-export function guardScope(text: string, root: string): "global" | "project" {
-	if (!/^(?:user\s+(?:rule|prefers?|wants?|correction|dislikes?)|preference)\b/i.test(text)) return "project";
-	const name = root.slice(root.lastIndexOf(sep) + 1);
-	const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	if (name && new RegExp(`\\b${escaped}\\b`, "i").test(text)) return "project";
-	if (text.toLowerCase().includes(root.toLowerCase())) return "project";
-	return "global";
-}
-
 /** Run a synchronous memo call against one store without touching callers' env. */
 function inStore<T>(dir: string, fn: () => T): T {
 	const prev = process.env.MEMORY_DIR;
@@ -105,7 +96,7 @@ function inStore<T>(dir: string, fn: () => T): T {
 function makeSlots(cwd: string): Slot[] {
 	const gDir = globalStoreDir();
 	const pDir = projectStoreDir(cwd);
-	const global: Slot = { scope: "global", title: "Global memory", dir: gDir, wake: null, offerNap: false, napStalled: false };
+	const global: Slot = { scope: "global", title: "Global memory", dir: gDir, wake: null, offerNap: false, napStalled: false, napFailures: 0, napRetryAt: 0 };
 	if (pDir === gDir) return [global];
 	return [
 		global,
@@ -116,6 +107,8 @@ function makeSlots(cwd: string): Slot[] {
 			wake: null,
 			offerNap: false,
 			napStalled: false,
+			napFailures: 0,
+			napRetryAt: 0,
 		},
 	];
 }
@@ -160,16 +153,18 @@ Your memory is OptMem — permanent memory that outlives every session, compacti
 
 Use the \`memo\` tool for everything below — never bash, and never edit or delete anything under the memory directories. The tool's \`scope\` argument selects the store: omit it or pass \`"project"\` for project facts, pass \`"global"\` ONLY for cross-project facts or user preferences (and pass the same \`scope\` for nap/forget of blocks listed under that store). When memo output says \`Run: memo <command> <args>\`, translate it into a memo tool call with that scope: \`memo nap 0-15 "summary"\` means memo({ command: "nap", args: ["0-15", "summary"], scope }).
 
-### Register memories (mandatory)
+### Register memories
 
-Call memo with command "note" whenever you learn something new, or something worth keeping happens: a task worth real effort, a fact or insight the user teaches you, anything you learn about their life (even indirectly), any event of lasting effect. One line, at most ${limit} bytes. Do not register redundant memories.
+Call memo with command "note" only for what will still matter in three months: durable user preferences, non-obvious project decisions and facts. Skip one-off task progress, temporary state, and anything the repo or git log already shows. One line, at most ${limit} bytes, and pass \`scope\` ("global" for user preferences and cross-project facts, "project" otherwise). Do not register redundant memories.
+
+When a saved fact changes, use memo "supersede" with the old memory's id and store to replace it rather than adding a contradicting note. Use memo "delete" (with the id and store) to permanently erase a secret or private detail noted by mistake.
 
 If a memo result or an OptMem message asks for a compression, do it before your next action.
 
 ### When you need an old memory: search, or navigate
 
-- memo command "recall" without \`scope\` searches both stores' memories word for word (pass \`scope\` to search one store).
-- Memories form a binary tree of one-line summaries — every \`#a-b\` line below is one node. memo command "zoom" opens a node into its two halves, down to the raw memories.
+- memo "recall" takes a case-insensitive JavaScript regex for exact matches; memo "search" ranks results by keywords when you don't know exact wording. Omitting \`scope\` searches both stores for either.
+- Memories form a binary tree of summaries — every \`#a-b\` line below is one node (brackets show its date range). memo command "zoom" opens a node into its two halves, down to raw memories.
 
 ### Subagents
 
@@ -236,6 +231,7 @@ function summarize(command: string, output: string, failed: boolean): string {
 			return due && first.startsWith("Compress") ? `compression due: #${due[1]}` : first;
 		}
 		case "recall":
+		case "search":
 			return output.split("\n").pop() ?? first;
 		case "wake": {
 			if (output.startsWith("Cannot wake")) return `cannot wake yet: compression #${due?.[1] ?? "?"} needed`;
@@ -261,6 +257,19 @@ export default function (pi: ExtensionAPI) {
 	/** "provider/model-id" for the nested calls; empty means the session model. */
 	let helperSpec = process.env.PI_OPTMEM_MODEL?.trim() ?? "";
 	let helperWarned = false;
+	let noteFailures = 0;
+	let noteRetryAt = 0;
+	const backoffMs = (failures: number) => Math.min(60_000 * 2 ** (failures - 1), 30 * 60_000);
+	const resetBackoffs = () => {
+		noteFailures = 0;
+		noteRetryAt = 0;
+		for (const s of slots) {
+			s.napStalled = false;
+			s.napFailures = 0;
+			s.napRetryAt = 0;
+			s.offerNap = true;
+		}
+	};
 	/** For /optmem completions, which get no context. */
 	let registry: ExtensionContext["modelRegistry"] | null = null;
 	/** What auto-note saved this session: the log is append-only, so show it. */
@@ -312,16 +321,15 @@ export default function (pi: ExtensionAPI) {
 	 * and compaction only. */
 	function afterTool(s: Slot, command: string, args: string[], code: number): void {
 		if (code !== 0) return;
-		if (command === "nap" || command === "forget") {
+		if (command === "note" || command === "import" || command === "delete" || command === "supersede") s.offerNap = true;
+		if (command === "nap" || command === "forget" || command === "delete" || command === "supersede") {
 			settleRefusal(s);
 			return;
 		}
-		// `config` alone only shows the sizes.
 		if (command !== "import" && !(command === "config" && args.length)) return;
 		try {
 			s.wake = wakeAll(s.dir);
 		} catch {
-			/* keep the previous snapshot */
 		}
 	}
 
@@ -343,7 +351,7 @@ export default function (pi: ExtensionAPI) {
 		if (!model) return null;
 		// No `reasoning` option turns thinking off where the API allows it; where
 		// it does not (OpenAI reasoning models), thinking spends the same budget.
-		const maxTokens = model.reasoning ? 4096 : 200;
+		const maxTokens = model.reasoning ? 4096 : 1024;
 		const msg = await ctx.modelRegistry
 			.streamSimple(
 				model,
@@ -370,8 +378,11 @@ export default function (pi: ExtensionAPI) {
 Commands, with CLI arguments split into the args array (no shell quoting; a note/summary text is ONE array element):
 - wake [part] [T] — re-read the memory in the chosen scope.
 - note "<one line>" — record one memory, within the byte limit in your Memory instructions. If the result asks for a compression, do it before anything else in the same scope: read the block it prints, then nap with your one-line summary.
-- nap — show the next pending compression. nap <lo-hi> "<one-line summary>" — submit one (e.g. args ["0-15", "…"]).
-- recall <regex> — search both stores' memories word for word if scope is omitted, or one store's when scope is given (JavaScript regex, case-insensitive).
+- nap — show the next pending compression. nap <lo-hi> "<one-line summary>" — submit one within the byte limit it prints (e.g. args ["0-15", "…"]).
+- recall <regex> — exact regex search over live memories (JavaScript regex, case-insensitive); both stores if scope is omitted, or one store's.
+- search <words> — ranked keyword search (BM25) over live memories; both stores if scope is omitted. Use it when you don't know exact wording.
+- supersede <id> "<one line>" — replace outdated memory #id with a new line in the same store.
+- delete <id> — permanently erase memory #id in that store (e.g. a secret or private detail).
 - zoom <lo-hi> — open a tree node into its two halves (e.g. "0-15"), down to raw memories.
 - forget <lo-hi> — drop a bad summary; the next nap rebuilds it.
 - config [NAME=VALUE …] — show or change sizes (e.g. WAKE_LINES=300).
@@ -383,6 +394,9 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 					Type.Literal("note"),
 					Type.Literal("nap"),
 					Type.Literal("recall"),
+					Type.Literal("search"),
+					Type.Literal("supersede"),
+					Type.Literal("delete"),
 					Type.Literal("zoom"),
 					Type.Literal("forget"),
 					Type.Literal("config"),
@@ -392,7 +406,8 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 			),
 			scope: Type.Optional(
 				Type.Union([Type.Literal("project"), Type.Literal("global")], {
-					description: "Store to use: 'project' (default) for this project, 'global' for user/cross-project facts.",
+					description:
+						"Store to use: 'project' (default) for project facts, 'global' for user preferences and cross-project facts. Pass explicitly for notes; must match the store of an id for delete/supersede/nap/forget.",
 				}),
 			),
 			args: Type.Optional(
@@ -405,7 +420,7 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const args = [...(params.args ?? [])];
 			if (params.command === "import" && args.length === 1) args[0] = userPath(ctx.cwd, args[0]);
-			if (params.command === "recall" && params.scope === undefined && slots.length > 1) {
+			if ((params.command === "recall" || params.command === "search") && params.scope === undefined && slots.length > 1) {
 				const parts: string[] = [];
 				let code = 0;
 				for (const s of slots) {
@@ -416,15 +431,11 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 				const text = parts.join("\n\n") || "No match.";
 				return {
 					content: [{ type: "text", text }],
-					details: { command: "recall", exitCode: code, summary: summarize("recall", text, code !== 0) },
+					details: { command: params.command, exitCode: code, summary: summarize(params.command, text, code !== 0) },
 					...(code !== 0 ? { isError: true } : {}),
 				};
 			}
-			const guarded =
-				params.command === "note" && params.scope === undefined && args.length === 1
-					? guardScope(args[0], projectRoot(ctx.cwd))
-					: undefined;
-			const slot = slotFor(guarded ?? params.scope);
+			const slot = slotFor(params.scope);
 			const res = inStore(slot.dir, () => runMemo([params.command, ...args]));
 			afterTool(slot, params.command, args, res.code);
 			let text = res.output;
@@ -434,9 +445,6 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 				text = text.split("\n\n")[0];
 			} else if (params.command === "note" && text.includes("Run: memo nap")) {
 				text += `\n(Submit this compression with scope: "${slot.scope}".)`;
-			}
-			if (guarded === "global") {
-				text += `\n(Routed to global memory by scope guard; pass scope explicitly to override.)`;
 			}
 			// "Cannot wake" (exit 1) is not a failure: it carries the compression
 			// the model must do next. Everything else non-zero is a usage error.
@@ -496,38 +504,64 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 			let t = textOf(m).trim();
 			if (!t) continue;
 			if (role === "user") hasUser = true;
-			if (t.length > 400) t = t.slice(0, 400) + "…";
+			const cp = Array.from(t);
+			if (cp.length > 400) t = cp.slice(0, 400).join("") + "…";
 			lines.push(`${role}: ${t}`);
 		}
 		if (!started) {
-			// The marker left the branch (/tree, fork): restart from its end
-			// rather than stalling forever.
 			markBranch(ctx);
 			return { id: null, text: "", hasUser: false };
 		}
 		let text = lines.join("\n");
-		if (text.length > 6000) text = text.slice(-6000);
+		const all = Array.from(text);
+		if (all.length > 6000) text = all.slice(-6000).join("");
 		return { id: lastId, text, hasUser };
 	}
+
+	const distillTool = {
+		name: "save_memory",
+		description: "Save one durable memory. Call at most once; make no call when nothing qualifies.",
+		parameters: Type.Object({
+			scope: Type.Union([Type.Literal("global"), Type.Literal("project")]),
+			line: Type.String(),
+		}),
+	};
 
 	async function distill(ctx: ExtensionContext, conversation: string): Promise<void> {
 		const pSlot = projectSlot();
 		const gSlot = globalSlot();
 		if (!pSlot.wake && !gSlot.wake) return;
-		// The logs, not the snapshots: they hold this session's notes too.
+		const model = helperModel(ctx);
+		if (!model) return;
 		const pKnown = pSlot.wake ? inStore(pSlot.dir, () => recent(8)) : { lines: [], entryChars: 280 };
 		const gKnown = gSlot.wake ? inStore(gSlot.dir, () => recent(6)) : { lines: [], entryChars: 280 };
 		const entryChars = pSlot.wake ? pKnown.entryChars : gKnown.entryChars;
-		const reply = await ask(
-			ctx,
-			`You maintain two permanent memory stores for the agent you serve. GLOBAL is for the user's cross-project preferences, habits, and facts that apply in every project. PROJECT is for facts, decisions, and state specific to this project only. Extract at most ONE line of lasting value from the conversation, at most ${entryChars} bytes. Reply with "GLOBAL: <line>" for a cross-project user preference or fact, "PROJECT: <line>" for anything specific to this project, or exactly NOTHING if nothing qualifies. Never duplicate what is already known.`,
-			`Already known (global):\n${gKnown.lines.join("\n") || "(none)"}\n\nAlready known (project):\n${pKnown.lines.join("\n") || "(none)"}\n\nConversation:\n${conversation}\n\nReply with GLOBAL: <line>, PROJECT: <line>, or NOTHING.`,
-		);
-		if (!reply || /^NOTHING\b/i.test(reply)) return;
-		const m = /^(GLOBAL|PROJECT):\s*(.*)$/i.exec(reply);
-		const scope = m ? m[1].toLowerCase() as "global" | "project" : "project";
-		const body = m ? m[2].trim() : reply;
-		if (!body || /^NOTHING\b/i.test(body)) return;
+		const msg = await ctx.modelRegistry
+			.streamSimple(
+				model,
+				{
+					systemPrompt: `You maintain two permanent memory stores for an AI agent. global holds the user's cross-project preferences and facts that apply everywhere; project holds non-obvious decisions and facts specific to this project. Save at most ONE line via save_memory that will still matter in three months — skip task progress, trivia, and anything already known below. Make no tool call when nothing qualifies.`,
+					messages: [
+						{
+							role: "user",
+							content: `Already known (global):\n${gKnown.lines.join("\n") || "(none)"}\n\nAlready known (project):\n${pKnown.lines.join("\n") || "(none)"}\n\nConversation:\n${conversation}`,
+							timestamp: Date.now(),
+						},
+					],
+					tools: [distillTool],
+				},
+				{ maxTokens: model.reasoning ? 4096 : 1024, maxRetries: 1, signal: shutdown.signal },
+			)
+			.result();
+		if (msg.stopReason === "aborted") return;
+		if (msg.stopReason === "error") throw new Error("auto-note model call failed");
+		const call = Array.isArray(msg.content)
+			? msg.content.find((b: any) => b?.type === "toolCall" && b.name === "save_memory")
+			: undefined;
+		if (!call) return;
+		const body = typeof (call as any).arguments?.line === "string" ? (call as any).arguments.line.trim() : "";
+		const scope = (call as any).arguments?.scope === "global" ? "global" : "project";
+		if (!body) return;
 		const slot = slotFor(scope);
 		if (!slot.wake) return;
 		const text = fitBytes(body, slot.wake.limit);
@@ -565,14 +599,16 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 			}
 			if (shutdown.signal.aborted) return;
 			if (!line) {
-				// Hand compressions back to the agent rather than let them pile up.
 				s.napStalled = true;
+				s.napFailures++;
+				s.napRetryAt = Date.now() + backoffMs(s.napFailures);
 				s.offerNap = true;
 				status(ctx, `compression failed (${s.scope}); the agent will do it`);
 				return;
 			}
 			const out = inStore(s.dir, () => runMemo(["nap", m[1], fitBytes(line, +m[2])]));
 			if (out.code !== 0) break;
+			s.napFailures = 0;
 			done++;
 		}
 		if (!done) return;
@@ -587,21 +623,22 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 		busy = true;
 		void (async () => {
 			try {
-				if (conversation) {
+				if (conversation && Date.now() >= noteRetryAt) {
 					try {
 						await distill(ctx, conversation);
+						noteFailures = 0;
 					} catch {
-						/* keep compressing other stores */
+						noteFailures++;
+						noteRetryAt = Date.now() + backoffMs(noteFailures);
 					}
 				}
 				if (compressor(ctx)) {
 					for (const s of slots) {
-						if (!s.wake) continue;
-						s.napStalled = false; // try the model again
+						if (!s.wake || Date.now() < s.napRetryAt) continue;
+						s.napStalled = false;
 						try {
 							await compress(s, ctx);
 						} catch {
-							/* keep compressing other stores */
 						}
 					}
 				}
@@ -709,11 +746,18 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 					case "autonap": {
 						const v = onOff(arg, sub === "autonote" ? autoNote : autoNap);
 						if (v === null) return ctx.ui.notify(`Usage: /optmem ${sub} on|off`, "error");
-						if (sub === "autonote") autoNote = v;
-						else {
+						if (sub === "autonote") {
+							autoNote = v;
+							if (v) {
+								noteFailures = 0;
+								noteRetryAt = 0;
+							}
+						} else {
 							autoNap = v;
 							for (const s of slots) {
 								s.napStalled = false;
+								s.napFailures = 0;
+								s.napRetryAt = 0;
 								s.offerNap = true;
 							}
 						}
@@ -724,7 +768,7 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 					case "model": {
 						if (!arg || arg === "default") {
 							helperSpec = "";
-							for (const s of slots) s.napStalled = false;
+							resetBackoffs();
 							return ctx.ui.notify("OptMem: auto-note and auto-compress use the session model.", "info");
 						}
 						const m = findModel(ctx.modelRegistry, arg);
@@ -732,7 +776,7 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 						if (!ctx.modelRegistry.hasConfiguredAuth(m)) return ctx.ui.notify(`OptMem: ${arg} has no credentials configured.`, "error");
 						helperSpec = arg;
 						helperWarned = false;
-						for (const s of slots) s.napStalled = false;
+						resetBackoffs();
 						return ctx.ui.notify(`OptMem: auto-note and auto-compress use ${arg} for this session.`, "info");
 					}
 					default:

@@ -1,19 +1,21 @@
 /**
  * memo.ts — TypeScript port of OptMem (https://github.com/VictorTaelin/OptMem),
- * vendored at upstream commit f5b6a24a59b4. Byte-compatible with the Python
- * original: same fixed-width records, same LOG.txt/TREE layout, same command
- * semantics, so both implementations can share one store.
+ * vendored at upstream commit f5b6a24a59b4.
  *
- * Deliberate divergences from the Python original:
+ * Divergences from the Python original:
+ * - Tree summaries above span 16 have larger per-level budgets and record
+ *   widths in TREE/<size> (legacy levels are rebuilt on first use), plus date
+ *   ranges in wake/zoom block labels. Do not mix Python memo on the same store.
+ * - Extra commands: `search` (BM25 keyword ranking), `delete` (in-place log
+ *   tombstone), and `supersede` (SUPERSEDED sidecar). Superseded and deleted
+ *   entries are skipped by recall, zoom, wake and naps.
  * - Locking: Python uses fcntl.flock on `.lock`; Node has no flock, so this
  *   port uses an atomic mkdir lock (`.lockdir`) with stale breaking. The two
- *   locks do NOT interlock — never run the Python tool concurrently with
- *   this one on the same store. Sequential use is safe.
+ *   locks do NOT interlock.
  * - Regexes in `recall` are JS RegExp (flag "iu", retried with "i" when
  *   Unicode mode rejects an escape such as `\-`), not Python re.
- * - Messages name the tool as `memo` instead of the script path.
- * - `init` does not print the AGENTS.md template (the extension injects the
- *   instructions itself).
+ * - Messages name the tool as `memo` instead of the script path, and `init`
+ *   does not print the AGENTS.md template (the extension injects it).
  *
  * The memories live in ~/.optmem/memory, or in $MEMORY_DIR if set.
  */
@@ -26,6 +28,7 @@ import {
 	openSync,
 	readFileSync,
 	readSync,
+	readdirSync,
 	renameSync,
 	statSync,
 	writeFileSync,
@@ -48,7 +51,21 @@ const KNOBS: Record<string, [number, string]> = {
 	PART_LINES: [500, "output paging: largest part, in lines"],
 };
 
-const RAW_MAX = 16; // blocks up to this many memories compress from the raw log
+const RAW_MAX = 16;
+const TOMBSTONE = "\0deleted";
+
+function isDeleted(text: string): boolean {
+	return text.startsWith("\0");
+}
+
+function treeChars(size: number): number {
+	if (size <= RAW_MAX) return KNOBS.ENTRY_CHARS[0];
+	return Math.min(2048, Math.round((KNOBS.ENTRY_CHARS[0] * Math.log2(size)) / 4));
+}
+
+function treeRec(size: number): number {
+	return size <= RAW_MAX ? TREE_REC : treeChars(size) + 8;
+}
 
 // Records are FIXED WIDTH, so a memory or a block is found by seeking to its
 // offset — no scanning, no index file to keep in sync. Position IS identity.
@@ -168,7 +185,24 @@ function store(): string {
 	}
 	mkdirSync(join(d, "TREE"), { recursive: true });
 	if (!existsSync(logPath(d))) closeSync(openSync(logPath(d), "a"));
+	migrateTree(d);
 	return d;
+}
+
+function migrateTree(d: string): void {
+	const dir = join(d, "TREE");
+	const levels = readdirSync(dir)
+		.filter((n) => /^\d+$/.test(n))
+		.map(Number)
+		.sort((a, b) => a - b);
+	const legacy = levels.find((s) => s > RAW_MAX && statSync(join(dir, String(s))).size % treeRec(s) !== 0);
+	if (legacy === undefined) return;
+	const unlock = locked(d);
+	try {
+		for (const s of levels) if (s >= legacy) truncateSync(treePath(d, s), 0);
+	} finally {
+		unlock();
+	}
 }
 
 function size(k: string, v: string, where = ""): number {
@@ -310,12 +344,13 @@ function* logScan(d: string): Generator<[number, string, string]> {
 /** The summary of block [lo,hi), in one seek. null if not built yet. */
 function treeGet(d: string, lo: number, hi: number): string | null {
 	const size = hi - lo;
+	const width = treeRec(size);
 	let rec: Buffer;
 	try {
 		const fd = openSync(treePath(d, size), "r");
 		try {
-			const buf = Buffer.alloc(TREE_REC);
-			const n = readSync(fd, buf, 0, TREE_REC, Math.floor(lo / size) * TREE_REC);
+			const buf = Buffer.alloc(width);
+			const n = readSync(fd, buf, 0, width, Math.floor(lo / size) * width);
 			rec = buf.subarray(0, n);
 		} finally {
 			closeSync(fd);
@@ -402,14 +437,15 @@ function logAppend(d: string, items: [string, string][]): number {
 /** Write block [lo,hi). Only ever appends one record to one level file. */
 function treePut(d: string, lo: number, hi: number, text: string): boolean {
 	const size = hi - lo;
+	const width = treeRec(size);
 	const unlock = locked(d);
 	try {
 		const p = treePath(d, size);
-		repair(p, TREE_REC);
-		if (count(p, TREE_REC) !== Math.floor(lo / size)) return false;
+		repair(p, width);
+		if (count(p, width) !== Math.floor(lo / size)) return false;
 		const fd = openSync(p, "a");
 		try {
-			writeSync(fd, pad(text, TREE_REC));
+			writeSync(fd, pad(text, width));
 			fsyncSync(fd);
 		} finally {
 			closeSync(fd);
@@ -428,11 +464,12 @@ function treeDrop(d: string, lo: number, hi: number): [number, number][] {
 	try {
 		while (size <= logLen(d)) {
 			const p = treePath(d, size);
+			const width = treeRec(size);
 			const k = Math.floor(lo / size);
-			const n = count(p, TREE_REC);
+			const n = count(p, width);
 			if (n > k) {
 				for (let i = k; i < n; i++) gone.push([i * size, (i + 1) * size]);
-				truncateSync(p, k * TREE_REC);
+				truncateSync(p, k * width);
 			}
 			size *= 2;
 		}
@@ -440,6 +477,52 @@ function treeDrop(d: string, lo: number, hi: number): [number, number][] {
 	} finally {
 		unlock();
 	}
+}
+
+function supersededMap(d: string): Map<number, number> {
+	const out = new Map<number, number>();
+	const p = join(d, "SUPERSEDED");
+	if (!existsSync(p)) return out;
+	for (const line of readFileSync(p, "utf8").split("\n")) {
+		const m = /^(\d+) (\d+)$/.exec(line.trim());
+		if (m) out.set(+m[1], +m[2]);
+	}
+	return out;
+}
+
+function markSuperseded(d: string, oldId: number, newId: number): void {
+	const unlock = locked(d);
+	try {
+		const p = join(d, "SUPERSEDED");
+		const prev = existsSync(p) ? readFileSync(p, "utf8") : "";
+		const tmp = `${p}.${process.pid}.tmp`;
+		writeFileSync(tmp, `${prev}${prev && !prev.endsWith("\n") ? "\n" : ""}${oldId} ${newId}\n`, "utf8");
+		renameSync(tmp, p);
+	} finally {
+		unlock();
+	}
+}
+
+function logTombstone(d: string, id: number, date: string): void {
+	const unlock = locked(d);
+	try {
+		repair(logPath(d), LOG_REC);
+		const fd = openSync(logPath(d), "r+");
+		try {
+			const rec = pad(`#${id} ${date} ${TOMBSTONE}`, LOG_REC);
+			writeSync(fd, rec, 0, rec.length, id * LOG_REC);
+			fsyncSync(fd);
+		} finally {
+			closeSync(fd);
+		}
+	} finally {
+		unlock();
+	}
+}
+
+function dropLeaf(d: string, id: number): void {
+	const lo = id % 2 === 0 ? id : id - 1;
+	treeDrop(d, lo, lo + 2);
 }
 
 // ---------------------------------------------------------------- parsing
@@ -456,15 +539,20 @@ function blockId(s: string): [number, number] {
 	return [lo, hi];
 }
 
-function check(ctx: Ctx, text: string): string {
+function summaryChars(ctx: Ctx, size: number): number {
+	return size <= RAW_MAX ? ctx.knobs.ENTRY_CHARS : treeChars(size);
+}
+
+function check(ctx: Ctx, text: string, limit = ctx.knobs.ENTRY_CHARS): string {
 	text = text.trim();
 	if (!text) die("Empty. A memory is one line of text.");
 	if (text.includes("\n") || text.includes("\r")) {
 		die(`${text.split("\n").length} lines. A memory is one line: merge them, or note them separately.`);
 	}
+	if (text.includes("\0")) die("A memory cannot contain NUL bytes.");
 	const n = byteLen(text);
-	if (n > ctx.knobs.ENTRY_CHARS) {
-		die(`Too long: ${n} bytes, limit ${ctx.knobs.ENTRY_CHARS}. Accented characters cost 2 bytes. Compress it further.`);
+	if (n > limit) {
+		die(`Too long: ${n} bytes, limit ${limit}. Non-ASCII characters cost 2–4 bytes each. Compress it further.`);
 	}
 	return text;
 }
@@ -476,7 +564,7 @@ function pending(ctx: Ctx, T: number, limit?: number): [number, number][] {
 	const todo: [number, number][] = [];
 	let size = 2;
 	while (size <= T) {
-		const have = count(treePath(ctx.d, size), TREE_REC);
+		const have = count(treePath(ctx.d, size), treeRec(size));
 		for (let k = have; k < Math.floor(T / size); k++) {
 			todo.push([k * size, (k + 1) * size]);
 			if (limit && todo.length >= limit) return todo;
@@ -490,18 +578,21 @@ function pendingCount(ctx: Ctx, T: number): number {
 	let n = 0;
 	let size = 2;
 	while (size <= T) {
-		n += Math.max(0, Math.floor(T / size) - count(treePath(ctx.d, size), TREE_REC));
+		n += Math.max(0, Math.floor(T / size) - count(treePath(ctx.d, size), treeRec(size)));
 		size *= 2;
 	}
 	return n;
 }
 
 function napPrompt(ctx: Ctx, lo: number, hi: number, left: number): string {
+	const limit = summaryChars(ctx, hi - lo);
 	let body: string;
 	if (hi - lo <= RAW_MAX) {
-		body = logSlice(ctx.d, lo, hi)
-			.map((e) => `  #${e[0]} ${e[1]} ${e[2]}`)
-			.join("\n");
+		const sup = supersededMap(ctx.d);
+		const rows = logSlice(ctx.d, lo, hi)
+			.filter((e) => !isDeleted(e[2]) && !sup.has(e[0]))
+			.map((e) => `  #${e[0]} ${e[1]} ${e[2]}`);
+		body = rows.join("\n") || "  (every memory in this block was deleted or superseded)";
 	} else {
 		const mid = Math.floor((lo + hi) / 2);
 		const halves: string[] = [];
@@ -521,7 +612,7 @@ function napPrompt(ctx: Ctx, lo: number, hi: number, left: number): string {
 		? ""
 		: `\n${left === 1 ? "1 compression remains" : `${left} compressions remain`} after this one.`;
 	return (
-		`Compress memories #${lo}-${hi - 1} into one line of at most ${ctx.knobs.ENTRY_CHARS} bytes.\n` +
+		`Compress memories #${lo}-${hi - 1} into one line of at most ${limit} bytes.\n` +
 		`Keep what has lasting effect, drop what does not. Invent nothing.\n\n` +
 		`${body}\n${tail}\n` +
 		`Run: ${ME} nap ${lo}-${hi - 1} "<your line>"`
@@ -569,6 +660,15 @@ function paginate(ctx: Ctx, lines: string[]): string[][] {
 	return parts;
 }
 
+function fmtEntry(e: [number, string, string], sup?: Map<number, number>): string {
+	const tag = sup?.has(e[0]) ? ` [superseded by #${sup.get(e[0])}]` : "";
+	return `#${e[0]} ${e[1]} ${e[2]}${tag}`;
+}
+
+function blockLine(d: string, lo: number, hi: number, text: string): string {
+	return `#${lo}-${hi - 1} [${logGet(d, lo)[1]}..${logGet(d, hi - 1)[1]}] ${text}`;
+}
+
 function cmdWake(ctx: Ctx, args: string[]): string {
 	const now = logLen(ctx.d);
 	let k = 1;
@@ -585,10 +685,11 @@ function cmdWake(ctx: Ctx, args: string[]): string {
 		return `No memories yet. Record the first with: ${ME} note "<one line>"\nYou are awake.`;
 	}
 	const lines: string[] = [];
+	const sup = supersededMap(ctx.d);
 	for (const [lo, hi] of cover(T, ctx.knobs.WAKE_LINES)) {
 		if (hi - lo === 1) {
 			const e = logGet(ctx.d, lo);
-			lines.push(`#${e[0]} ${e[1]} ${e[2]}`);
+			if (!isDeleted(e[2])) lines.push(fmtEntry(e, sup));
 		} else {
 			let s = treeGet(ctx.d, lo, hi);
 			if (s === null) {
@@ -604,7 +705,7 @@ function cmdWake(ctx: Ctx, args: string[]): string {
 			if (s === null) {
 				die(`The summary of #${lo}-${hi - 1} is blank. Run: ${ME} forget ${lo}-${hi - 1}`);
 			}
-			lines.push(`#${lo}-${hi - 1} ${s}`);
+			lines.push(blockLine(ctx.d, lo, hi, s));
 		}
 	}
 	const parts = paginate(ctx, lines);
@@ -629,6 +730,9 @@ function cmdWake(ctx: Ctx, args: string[]): string {
 function cmdNote(ctx: Ctx, args: string[]): string {
 	if (args.length !== 1) die(`usage: ${ME} note "<one line, at most ${ctx.knobs.ENTRY_CHARS} bytes>"`);
 	const text = check(ctx, args[0]);
+	for (const e of logScan(ctx.d)) {
+		if (!isDeleted(e[2]) && e[2] === text) return `Already noted as #${e[0]}.`;
+	}
 	const i = logAppend(ctx.d, [[today(), text]]);
 	let out = `Saved as #${i}.`;
 	const nap = nextNap(ctx, i + 1);
@@ -652,7 +756,7 @@ function cmdNap(ctx: Ctx, args: string[]): string {
 			} else {
 				die(`Wrong block: ${args[0]}. Blocks are built in order; the next is ${todo[0][0]}-${todo[0][1] - 1}. Run: ${ME} nap`);
 			}
-		} else if (!treePut(ctx.d, lo, hi, check(ctx, args[1]))) {
+		} else if (!treePut(ctx.d, lo, hi, check(ctx, args[1], summaryChars(ctx, hi - lo)))) {
 			out.push(`${lo}-${hi - 1} was settled or forgotten meanwhile.`);
 		} else {
 			out.push(`${lo}-${hi - 1} saved.`);
@@ -706,23 +810,120 @@ function cmdForget(ctx: Ctx, args: string[]): string {
 	return `Forgot ${plural(gone.length, "summary")}, from ${gone[0][0]}-${gone[0][1] - 1} up. Run: ${ME} nap`;
 }
 
+function cmdDelete(ctx: Ctx, args: string[]): string {
+	if (args.length !== 1 || !/^\d+$/.test(args[0])) die(`usage: ${ME} delete <id>`);
+	const id = +args[0];
+	if (id >= logLen(ctx.d)) die(`No memory #${id}.`);
+	const e = logGet(ctx.d, id);
+	if (isDeleted(e[2])) return `#${id} is already deleted.`;
+	logTombstone(ctx.d, id, e[1]);
+	dropLeaf(ctx.d, id);
+	let msg = `Deleted #${id}.`;
+	const p = pendingCount(ctx, logLen(ctx.d));
+	if (p) msg += `\n${plural(p, "compression")} pending. Run: ${ME} nap`;
+	return msg;
+}
+
+function cmdSupersede(ctx: Ctx, args: string[]): string {
+	if (args.length !== 2 || !/^\d+$/.test(args[0])) die(`usage: ${ME} supersede <id> "<one line>"`);
+	const oldId = +args[0];
+	if (oldId >= logLen(ctx.d)) die(`No memory #${oldId}.`);
+	if (isDeleted(logGet(ctx.d, oldId)[2])) die(`#${oldId} is deleted.`);
+	const text = check(ctx, args[1]);
+	const newId = logAppend(ctx.d, [[today(), text]]);
+	markSuperseded(ctx.d, oldId, newId);
+	dropLeaf(ctx.d, oldId);
+	let msg = `Superseded #${oldId} with #${newId}.`;
+	const p = pendingCount(ctx, logLen(ctx.d));
+	if (p) msg += `\n${plural(p, "compression")} pending. Run: ${ME} nap`;
+	return msg;
+}
+
+const wordSegmenter = new Intl.Segmenter("und", { granularity: "word" });
+
+function tokens(text: string): string[] {
+	const out: string[] = [];
+	for (const part of wordSegmenter.segment(text.normalize("NFC").toLowerCase())) {
+		if (!part.isWordLike) continue;
+		const w = part.segment.normalize("NFC");
+		out.push(w);
+		const bare = w.normalize("NFD").replace(/\p{M}/gu, "");
+		if (bare && bare !== w) out.push(bare);
+	}
+	return out;
+}
+
+function cmdSearch(ctx: Ctx, args: string[]): string {
+	if (!args.length) die(`usage: ${ME} search <words>`);
+	const terms = [...new Set(tokens(args.join(" ")))];
+	if (!terms.length) die("Query has no searchable words.");
+	const want = new Set(terms);
+	const sup = supersededMap(ctx.d);
+	let totalDocs = 0;
+	let totalLen = 0;
+	const matched: { e: [number, string, string]; tf: Map<string, number>; len: number }[] = [];
+	for (const e of logScan(ctx.d)) {
+		if (isDeleted(e[2]) || sup.has(e[0])) continue;
+		totalDocs++;
+		const tk = tokens(`${e[1]} ${e[2]}`);
+		totalLen += tk.length;
+		const tf = new Map<string, number>();
+		let hits = 0;
+		for (const t of tk) {
+			if (!want.has(t)) continue;
+			tf.set(t, (tf.get(t) ?? 0) + 1);
+			hits++;
+		}
+		if (hits) matched.push({ e, tf, len: tk.length });
+	}
+	if (!matched.length) return "No match.";
+	const avgdl = totalLen / Math.max(1, totalDocs);
+	const df = new Map<string, number>();
+	for (const m of matched) for (const t of m.tf.keys()) df.set(t, (df.get(t) ?? 0) + 1);
+	const k1 = 1.2;
+	const b = 0.75;
+	const scored = matched
+		.map((m) => {
+			let s = 0;
+			for (const [t, f] of m.tf) {
+				const n = df.get(t) ?? 0;
+				const idf = Math.log(1 + (totalDocs - n + 0.5) / (n + 0.5));
+				s += idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + (b * m.len) / avgdl)));
+			}
+			return { e: m.e, score: s };
+		})
+		.sort((a, b2) => b2.score - a.score || b2.e[0] - a.e[0]);
+	const out: string[] = [];
+	let size = 0;
+	for (const s of scored) {
+		const line = fmtEntry(s.e);
+		const n = byteLen(line) + 1;
+		if (out.length && size + n > ctx.knobs.PART_CHARS) break;
+		out.push(line);
+		size += n;
+	}
+	const tail = out.length < scored.length ? `Top ${out.length} of ${scored.length} matches (ranked).` : `${plural(scored.length, "match")} (ranked).`;
+	return out.join("\n") + "\n" + tail;
+}
+
 function cmdRecall(ctx: Ctx, args: string[]): string {
 	if (args.length !== 1) die(`usage: ${ME} recall <regex>`);
 	let pat: RegExp;
 	try {
 		pat = new RegExp(args[0], "iu");
 	} catch {
-		// Unicode mode rejects escapes Python accepts, like `\-` and `\ `.
 		try {
 			pat = new RegExp(args[0], "i");
 		} catch (e) {
 			die(`bad regex: ${(e as Error).message}`);
 		}
 	}
+	const sup = supersededMap(ctx.d);
 	let hits = 0;
 	let size = 0;
 	const out: string[] = [];
 	for (const e of logScan(ctx.d)) {
+		if (isDeleted(e[2]) || sup.has(e[0])) continue;
 		const line = `#${e[0]} ${e[1]} ${e[2]}`;
 		if (!pat.test(line)) continue;
 		hits++;
@@ -744,6 +945,7 @@ function cmdZoom(ctx: Ctx, args: string[]): string {
 	const T = logLen(ctx.d);
 	if (lo >= T) die(`#${args[0]} is beyond the memory: it holds ${plural(T, "memory")}. Run: ${ME} wake`);
 	const mid = Math.floor((lo + hi) / 2);
+	const sup = supersededMap(ctx.d);
 	const out: string[] = [];
 	for (const [a, b] of [
 		[lo, mid],
@@ -752,9 +954,10 @@ function cmdZoom(ctx: Ctx, args: string[]): string {
 		if (a >= T) continue; // the future: no memories there yet
 		if (b - a === 1) {
 			const e = logGet(ctx.d, a);
-			out.push(`#${e[0]} ${e[1]} ${e[2]}`);
+			if (!isDeleted(e[2])) out.push(fmtEntry(e, sup));
 		} else {
-			out.push(`#${a}-${b - 1} ${treeGet(ctx.d, a, b) ?? "not compressed yet"}`);
+			const s = treeGet(ctx.d, a, b);
+			out.push(blockLine(ctx.d, a, b, s ?? "not compressed yet"));
 		}
 	}
 	return out.join("\n");
@@ -814,23 +1017,29 @@ const COMMANDS: Record<string, Cmd> = {
 	note: cmdNote,
 	nap: cmdNap,
 	recall: cmdRecall,
+	search: cmdSearch,
 	zoom: cmdZoom,
+	delete: cmdDelete,
+	supersede: cmdSupersede,
 	forget: cmdForget,
 	config: cmdConfig,
 	import: cmdImport,
 };
 
-const USAGE = `OptMem (TypeScript port): a permanent, append-only memory for AI agents.
+const USAGE = `OptMem: a permanent memory for AI agents.
 
-  ${ME} init             create this memory.
-  ${ME} wake [part [T]]  read your memory. Run first, every session.
-  ${ME} note "..."       record one memory: one short line.
-  ${ME} nap [id "..."]   do the pending compressions.
-  ${ME} recall <regex>   search every memory ever recorded.
-  ${ME} zoom <lo>-<hi>   open a tree node: its two halves.
-  ${ME} forget <lo>-<hi> drop a bad summary; nap rebuilds it.
-  ${ME} config [NAME=N]  show this memory's sizes, or change one.
-  ${ME} import <file>    bulk-load dated memories (bootstrap only).
+  ${ME} init                  create this memory.
+  ${ME} wake [part [T]]       read your memory. Run first, every session.
+  ${ME} note "..."            record one memory: one short line.
+  ${ME} nap [id "..."]        do the pending compressions.
+  ${ME} recall <regex>        search live memories by JavaScript regex.
+  ${ME} search <words>        search live memories ranked by BM25 keywords.
+  ${ME} supersede <id> "..."  record a replacement for memory #id.
+  ${ME} delete <id>           erase memory #id in place.
+  ${ME} zoom <lo>-<hi>        open a tree node: its two halves.
+  ${ME} forget <lo>-<hi>      drop a bad summary; nap rebuilds it.
+  ${ME} config [NAME=N]       show this memory's sizes, or change one.
+  ${ME} import <file>         bulk-load dated memories (bootstrap only).
 
 The memories live in ~/.optmem/memory, or in $MEMORY_DIR if set.`;
 
@@ -881,7 +1090,10 @@ export function runMemo(argv: string[]): MemoResult {
 export function recent(n: number): { lines: string[]; entryChars: number } {
 	const ctx = context();
 	const T = logLen(ctx.d);
-	const lines = logSlice(ctx.d, Math.max(0, T - n), T).map((e) => `#${e[0]} ${e[1]} ${e[2]}`);
+	const sup = supersededMap(ctx.d);
+	const lines = logSlice(ctx.d, Math.max(0, T - n), T)
+		.filter((e) => !isDeleted(e[2]) && !sup.has(e[0]))
+		.map((e) => `#${e[0]} ${e[1]} ${e[2]}`);
 	return { lines, entryChars: ctx.knobs.ENTRY_CHARS };
 }
 

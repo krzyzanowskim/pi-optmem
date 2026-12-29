@@ -1,21 +1,25 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { runMemo, stats } from "./memo.ts";
-import { guardScope, projectRoot, projectStoreDir } from "./index.ts";
+import { projectRoot, projectStoreDir } from "./index.ts";
 
 const cleanups: string[] = [];
 let instance = 0;
-const savedEnv = { HOME: process.env.HOME, MEMORY_DIR: process.env.MEMORY_DIR };
+const savedEnv = {
+	HOME: process.env.HOME,
+	MEMORY_DIR: process.env.MEMORY_DIR,
+	PI_OPTMEM_AUTONOTE: process.env.PI_OPTMEM_AUTONOTE,
+};
 
 afterEach(() => {
 	while (cleanups.length) rmSync(cleanups.pop()!, { recursive: true, force: true });
-	if (savedEnv.HOME === undefined) delete process.env.HOME;
-	else process.env.HOME = savedEnv.HOME;
-	if (savedEnv.MEMORY_DIR === undefined) delete process.env.MEMORY_DIR;
-	else process.env.MEMORY_DIR = savedEnv.MEMORY_DIR;
+	for (const [k, v] of Object.entries(savedEnv)) {
+		if (v === undefined) delete process.env[k];
+		else process.env[k] = v;
+	}
 });
 
 function store(): { global: string; project: string; root: string } {
@@ -203,49 +207,72 @@ test("a broken project store disables only itself, leaving global working", asyn
 	await pi.events.get("session_shutdown")!({}, ctx);
 });
 
-test("scope guard routes only pure user-preference notes without project mentions", () => {
-	const root = "/Users/x/Devel/panda-app";
-	assert.equal(guardScope("User rule: never force-push", root), "global");
-	assert.equal(guardScope("User prefers tabs over spaces", root), "global");
-	assert.equal(guardScope("User prefers running panda-app tests locally", root), "project");
-	assert.equal(guardScope("User rule: build from /Users/x/Devel/panda-app", root), "project");
-	assert.equal(guardScope("Tests use a deterministic store", root), "project");
-});
-
-test("memo note guard reroutes unscoped user rules to global unless scope given", async () => {
+test("unscoped notes go to project even for user-preference phrasing; explicit scope wins", async () => {
 	const dirs = store();
 	const pi = makePi();
 	await load(pi);
 	const ctx = makeCtx("print", [], () => ({ stopReason: "stop", content: [] }));
 	await pi.events.get("session_start")!({}, ctx);
 	const tool = pi.tools[0];
-	const auto = await tool.execute("g1", { command: "note", args: ["User rule: always run tests before pushing"] }, undefined, undefined, ctx);
-	assert.equal(auto.details.scope, "global");
-	assert.match(auto.content[0].text, /Routed to global memory by scope guard/);
-	const forced = await tool.execute(
+	const unscoped = await tool.execute("g1", { command: "note", args: ["User rule: always run tests before pushing"] }, undefined, undefined, ctx);
+	assert.equal(unscoped.details.scope, "project");
+	const globalNote = await tool.execute(
 		"g2",
-		{ command: "note", scope: "project", args: ["User rule: always run tests before pushing"] },
+		{ command: "note", scope: "global", args: ["User rule: always run tests before pushing"] },
 		undefined,
 		undefined,
 		ctx,
 	);
-	assert.equal(forced.details.scope, "project");
+	assert.equal(globalNote.details.scope, "global");
 	assert.equal(inDir(dirs.global, () => stats()).memories, 1);
 	assert.equal(inDir(dirs.project, () => stats()).memories, 1);
 	await pi.events.get("session_shutdown")!({}, ctx);
 });
 
-test("auto-note classifies GLOBAL and PROJECT replies into their stores", async () => {
+test("memo tool delete, supersede and scopeless search span the chosen stores", async () => {
 	const dirs = store();
-	const answers = ["GLOBAL: user prefers dark terminals", "PROJECT: repo builds with turbo", "GLOBAL: NOTHING"];
+	const pi = makePi();
+	await load(pi);
+	const ctx = makeCtx("print", [], () => ({ stopReason: "stop", content: [] }));
+	await pi.events.get("session_start")!({}, ctx);
+	const tool = pi.tools[0];
+	await tool.execute("n1", { command: "note", args: ["project quokka alpha"] }, undefined, undefined, ctx);
+	await tool.execute("n2", { command: "note", scope: "global", args: ["user prefers quokka tabs"] }, undefined, undefined, ctx);
+	const both = await tool.execute("s1", { command: "search", args: ["quokka"] }, undefined, undefined, ctx);
+	assert.match(both.content[0].text, /project:/);
+	assert.match(both.content[0].text, /global:/);
+	const sup = await tool.execute("s2", { command: "supersede", args: ["0", "project wombat beta"] }, undefined, undefined, ctx);
+	assert.equal(sup.details.exitCode, 0, sup.content[0].text);
+	assert.equal(runMemoIn(dirs.project, ["recall", "alpha"]).output, "No match.");
+	const del = await tool.execute("d1", { command: "delete", scope: "global", args: ["0"] }, undefined, undefined, ctx);
+	assert.equal(del.details.exitCode, 0);
+	assert.equal(runMemoIn(dirs.global, ["recall", "quokka"]).output, "No match.");
+	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
+function runMemoIn<T>(dir: string, args: string[]): ReturnType<typeof runMemo> {
+	return inDir(dir, () => runMemo(args));
+}
+
+function toolCall(scope: string, line: string) {
+	return {
+		stopReason: "toolUse",
+		content: [{ type: "toolCall", id: "tc", name: "save_memory", arguments: { scope, line } }],
+	};
+}
+
+test("auto-note uses structured tool calls to pick global or project stores", async () => {
+	const dirs = store();
+	const answers = [
+		toolCall("global", "user prefers dark terminals"),
+		toolCall("project", "repo builds with turbo"),
+		{ stopReason: "stop", content: [] },
+	];
 	let call = 0;
 	const pi = makePi();
 	await load(pi);
 	const branch: any[] = [];
-	const ctx = makeCtx("tui", branch, () => ({
-		stopReason: "stop",
-		content: [{ type: "text", text: answers[call++] ?? "NOTHING" }],
-	}));
+	const ctx = makeCtx("tui", branch, () => answers[call++] ?? { stopReason: "stop", content: [] });
 	await pi.events.get("session_start")!({}, ctx);
 	for (let i = 0; i < 3; i++) {
 		branch.push(
@@ -259,6 +286,65 @@ test("auto-note classifies GLOBAL and PROJECT replies into their stores", async 
 	assert.deepEqual(inDir(dirs.project, () => stats()).memories, 1);
 	assert.match(inDir(dirs.global, () => runMemo(["recall", "dark terminals"])).output, /user prefers dark terminals/);
 	assert.match(inDir(dirs.project, () => runMemo(["recall", "turbo"])).output, /repo builds with turbo/);
+	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
+test("failed auto-note calls back off until settings reset the backoff", async () => {
+	store();
+	let noteCalls = 0;
+	const pi = makePi();
+	await load(pi);
+	const branch: any[] = [];
+	const ctx = makeCtx("tui", branch, (c: any) => {
+		if (c.tools) {
+			noteCalls++;
+			return { stopReason: "error", content: [] };
+		}
+		return { stopReason: "stop", content: [{ type: "text", text: "summary" }] };
+	});
+	await pi.events.get("session_start")!({}, ctx);
+	const pushExchange = async (n: number) => {
+		branch.push(
+			message(`u${n}`, "user", `User question number ${n} with enough characters to pass the transcript minimum length check.`),
+			message(`a${n}`, "assistant", "Assistant answer with plenty of detail to exceed the minimum exchange length threshold."),
+		);
+		await pi.events.get("agent_settled")!({ aborted: false }, ctx);
+		await flush();
+	};
+	await pushExchange(1);
+	assert.equal(noteCalls, 1);
+	await pushExchange(2);
+	assert.equal(noteCalls, 1);
+	await pi.commands.get("optmem")!.handler("autonote on", ctx);
+	await pushExchange(3);
+	assert.equal(noteCalls, 2);
+	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
+test("failed compressions back off between idle stretches until autonap resets", async () => {
+	const dirs = store();
+	inDir(dirs.project, () => {
+		runMemo(["init"]);
+		runMemo(["note", "compress me one"]);
+		runMemo(["note", "compress me two"]);
+	});
+	process.env.PI_OPTMEM_AUTONOTE = "0";
+	let napCalls = 0;
+	const pi = makePi();
+	await load(pi);
+	const ctx = makeCtx("tui", [], (c: any) => {
+		if (!c.tools) napCalls++;
+		return { stopReason: "error", content: [] };
+	});
+	await pi.events.get("session_start")!({}, ctx);
+	await flush();
+	assert.equal(napCalls, 1);
+	await pi.events.get("agent_settled")!({ aborted: false }, ctx);
+	await flush();
+	assert.equal(napCalls, 1);
+	await pi.commands.get("optmem")!.handler("autonap on", ctx);
+	await flush();
+	assert.equal(napCalls, 2);
 	await pi.events.get("session_shutdown")!({}, ctx);
 });
 
@@ -303,7 +389,11 @@ test("TUI auto-note writes to project store and auto-compress settles", async ()
 	const pi = makePi();
 	await load(pi);
 	const branch: any[] = [];
-	const ctx = makeCtx("tui", branch, () => ({ stopReason: "stop", content: [{ type: "text", text: "a lasting fact" }] }));
+	const ctx = makeCtx("tui", branch, (c: any) =>
+		c.tools
+			? toolCall("project", "a lasting fact")
+			: { stopReason: "stop", content: [{ type: "text", text: "compressed" }] },
+	);
 	await pi.events.get("session_start")!({}, ctx);
 	branch.push(
 		message("u1", "user", "Please remember that this project uses a deterministic test store for every memory check."),
@@ -376,7 +466,7 @@ test("auto-note captures the first exchange after compaction", async () => {
 	const pi = makePi();
 	await load(pi);
 	const branch: any[] = [message("old", "user", "before compaction")];
-	const ctx = makeCtx("tui", branch, () => ({ stopReason: "stop", content: [{ type: "text", text: "post-compaction fact" }] }));
+	const ctx = makeCtx("tui", branch, () => toolCall("project", "post-compaction fact"));
 	await pi.events.get("session_start")!({}, ctx);
 	branch.splice(0, branch.length, { id: "compaction", type: "compaction" });
 	await pi.events.get("session_compact")!({}, ctx);
@@ -388,6 +478,28 @@ test("auto-note captures the first exchange after compaction", async () => {
 	await flush();
 	assert.equal(inDir(dirs.project, () => stats()).memories, 1);
 	assert.match(inDir(dirs.project, () => runMemo(["recall", "post-compaction"])).output, /post-compaction fact/);
+	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
+test("auto-note truncates long non-Latin lines to valid UTF-8 within byte budget", async () => {
+	const dirs = store();
+	const pi = makePi();
+	await load(pi);
+	const branch: any[] = [];
+	const longLine = "日本語の設定と🚀絵文字の組み合わせ。".repeat(20);
+	const ctx = makeCtx("tui", branch, () => toolCall("project", longLine));
+	await pi.events.get("session_start")!({}, ctx);
+	branch.push(
+		message("u1", "user", "日本語で長い会話の内容を共有します。十分な文字数のメッセージです。"),
+		message("a1", "assistant", "了解しました。設定内容を記録する準備ができましたので確認します。"),
+	);
+	await pi.events.get("agent_settled")!({ aborted: false }, ctx);
+	await flush();
+	const raw = readFileSync(join(dirs.project, "LOG.txt"), "utf8");
+	assert.equal(raw.includes("\uFFFD"), false);
+	const savedText = raw.trimEnd().split(" ").slice(2).join(" ");
+	assert.ok(Buffer.byteLength(savedText, "utf8") <= 280);
+	assert.ok(savedText.length > 0);
 	await pi.events.get("session_shutdown")!({}, ctx);
 });
 

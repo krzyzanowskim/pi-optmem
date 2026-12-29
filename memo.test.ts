@@ -67,7 +67,7 @@ test("summary trees support wake, recall, zoom, forget and rebuild", () => {
 	assert.equal(awake.code, 0, awake.output);
 	assert.match(awake.output, /#99 2020-01-01 memory number 99/);
 	assert.match(run("recall", "^#7 ").output, /memory number 7,/);
-	assert.match(run("zoom", "0-3").output, /#0-1 summary for 0-1/);
+	assert.match(run("zoom", "0-3").output, /#0-1 \[2020-01-01\.\.2020-01-01\] summary for 0-1/);
 	assert.equal(run("zoom", "3-9").code, 1);
 	assert.equal(run("config", "WAKE_LINES=2").code, 0);
 	const before = statSync(join(dir, "TREE", "32")).size;
@@ -201,4 +201,139 @@ test("torn appends are repaired before the next note", () => {
 	assert.match(saved.output, /Saved as #0\./);
 	assert.equal(statSync(join(dir, "LOG.txt")).size % 320, 0);
 	assert.match(run("recall", "after torn").output, /#0 /);
+});
+
+test("larger tree levels get larger summary budgets and legacy widths rebuild", () => {
+	const dir = fresh();
+	for (let i = 0; i < 40; i++) assert.equal(run("note", `memory ${i}`).code, 0);
+	let prompted32 = "";
+	for (let i = 0; i < 200; i++) {
+		const res = run("nap");
+		if (res.output.includes("#0-31")) {
+			prompted32 = res.output;
+			break;
+		}
+		const m = res.output.match(/Run: memo nap (\d+-\d+) /);
+		assert.ok(m, res.output);
+		assert.equal(run("nap", m[1], `summary ${m[1]}`).code, 0);
+	}
+	assert.match(prompted32, /#0-31 into one line of at most 350 bytes/);
+	assert.equal(run("nap", "0-31", "s".repeat(340)).code, 0);
+	settle();
+	const width32 = statSync(join(dir, "TREE", "32")).size;
+	assert.ok(width32 > 288);
+	writeFileSync(join(dir, "TREE", "32"), `${" ".repeat(287)}\n`);
+	assert.equal(statSync(join(dir, "TREE", "32")).size, 288);
+	stats();
+	assert.equal(run("config", "WAKE_LINES=8").code, 0);
+	settle();
+	assert.equal(statSync(join(dir, "TREE", "32")).size, width32);
+	assert.match(run("wake").output, /\[\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2}\]/);
+});
+
+test("delete erases in place and keeps secrets out of recall and rebuilt summaries", () => {
+	const dir = fresh();
+	for (const text of ["alpha fact", "secret-token-xyz", "omega fact"]) run("note", text);
+	settle();
+	const del = run("delete", "1");
+	assert.equal(del.code, 0, del.output);
+	assert.equal(statSync(join(dir, "LOG.txt")).size, 3 * 320);
+	assert.equal(run("recall", "secret-token-xyz").output, "No match.");
+	const prompt = run("nap").output;
+	assert.ok(prompt.includes("alpha fact"));
+	assert.ok(!prompt.includes("secret-token-xyz"));
+	settle();
+	const awake = run("wake");
+	assert.equal(awake.code, 0);
+	assert.ok(!awake.output.includes("secret-token-xyz"));
+	assert.match(run("delete", "1").output, /already deleted/);
+	assert.equal(run("delete", "99").code, 1);
+});
+
+test("supersede replaces a memory and excludes the stale version from recall and naps", () => {
+	const dir = fresh();
+	run("note", "Q4 scope is A");
+	run("note", "unrelated quokka fact");
+	const res = run("supersede", "0", "Q4 scope is B");
+	assert.equal(res.code, 0, res.output);
+	assert.equal(stats().memories, 3);
+	const rec = run("recall", "Q4 scope").output;
+	assert.match(rec, /Q4 scope is B/);
+	assert.doesNotMatch(rec, /Q4 scope is A/);
+	const awake = run("wake").output;
+	assert.match(awake, /#0 .*Q4 scope is A \[superseded by #2\]/);
+});
+
+test("naps skip superseded entries when rebuilding", () => {
+	fresh();
+	run("note", "obsolete plan alpha");
+	run("note", "keep beta plan");
+	assert.equal(run("supersede", "0", "revised gamma plan").code, 0);
+	const prompt = run("nap").output;
+	assert.ok(!prompt.includes("obsolete plan alpha"), prompt);
+	assert.ok(prompt.includes("keep beta plan"));
+});
+
+test("search ranks by keywords and skips deleted and superseded memories", () => {
+	fresh();
+	run("note", "postgres postgres postgres tuning");
+	run("note", "postgres backup");
+	run("note", "deprecated postgres postgres docs");
+	run("delete", "2");
+	const res = run("search", "postgres");
+	assert.equal(res.code, 0);
+	const lines = res.output.split("\n").filter((l) => l.startsWith("#"));
+	assert.equal(lines.length, 2);
+	assert.match(lines[0], /^#0 /);
+	assert.match(lines[1], /^#1 /);
+	assert.match(res.output, /ranked/);
+	run("supersede", "1", "mysql backup");
+	assert.doesNotMatch(run("search", "postgres backup").output, /^#1 /m);
+	assert.equal(run("search", "zzzznotaword").output, "No match.");
+});
+
+test("non-Latin notes round-trip UTF-8 and respect byte limits", () => {
+	fresh();
+	assert.equal(run("note", "漢".repeat(94)).code, 1);
+	assert.equal(run("note", "漢".repeat(90)).code, 0);
+	assert.equal(run("note", "Пользователь предпочитает тихий терминал 🚀").code, 0);
+	assert.match(run("recall", "пользователь ПРЕДПОЧИТАЕТ").output, /тихий терминал 🚀/);
+	assert.equal(run("delete", "0").code, 0);
+	assert.equal(run("recall", "漢").output, "No match.");
+	settle();
+	const awake = run("wake");
+	assert.equal(awake.code, 0);
+	assert.ok(!awake.output.includes("漢"));
+	assert.ok(awake.output.includes("🚀"));
+});
+
+test("search tokenizes non-Latin scripts without spaces and folds diacritics", () => {
+	fresh();
+	run("note", "数据库迁移方案已经确定");
+	run("note", "การย้ายฐานข้อมูลสำเร็จแล้ว");
+	run("note", "إعدادات قاعدة البيانات محفوظة");
+	run("note", "Décision sur le café servi");
+	assert.notEqual(run("search", "数据库").output, "No match.");
+	assert.match(run("search", "数据库").output, /数据库迁移方案/);
+	assert.match(run("search", "ฐานข้อมูล").output, /การย้ายฐานข้อมูล/);
+	assert.match(run("search", "قاعدة البيانات").output, /إعدادات قاعدة البيانات/);
+	assert.match(run("search", "cafe").output, /café/);
+	assert.match(run("search", "café").output, /café/);
+});
+
+test("supersede works on non-Latin memories", () => {
+	fresh();
+	run("note", "设定使用旧数据库");
+	assert.equal(run("supersede", "0", "设定改用新数据库").code, 0);
+	const rec = run("recall", "数据库").output;
+	assert.match(rec, /设定改用新数据库/);
+	assert.doesNotMatch(rec, /设定使用旧数据库/);
+});
+
+test("note skips exact live duplicates and rejects NUL bytes", () => {
+	fresh();
+	assert.match(run("note", "repeatable fact").output, /Saved as #0\./);
+	assert.match(run("note", "repeatable fact").output, /Already noted as #0\./);
+	assert.equal(stats().memories, 1);
+	assert.equal(run("note", "bad\0byte").code, 1);
 });

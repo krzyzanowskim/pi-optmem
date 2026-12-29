@@ -18,12 +18,12 @@ Two memory stores so projects don't mix:
 - **Global** (`~/.optmem/memory`, or `$MEMORY_DIR` if set): your preferences and cross-project facts, loaded in every project.
 - **Project** (`~/.optmem/projects/`): facts about one project (scoped to its git root), loaded only there.
 
-Both stores are added to the system prompt so they survive compaction, and refreshed after compaction or with `/optmem`. The agent writes to them through a `memo` tool, using `scope: "project"` (default) or `"global"`. Obvious user preferences saved without a `scope` get routed to global; `recall` without `scope` searches both.
+Both stores are added to the system prompt so they survive compaction, and refreshed after compaction or with `/optmem`. The agent writes to them through a `memo` tool, using `scope: "project"` (default) or `"global"`. Outdated facts are replaced with `supersede` rather than contradicted, and secrets or mistakes can be erased with `delete`. `recall` (regex) and `search` (ranked keywords) search both stores when `scope` is omitted.
 
 In the interactive TUI, two background jobs run between runs:
 
-- **Auto-note**: saves notable facts or preferences from the exchange into the right store, without interrupting you. You can see what it saved in the status line and in `/optmem`.
-- **Auto-compress**: compresses memories while the session is idle instead of interrupting you. If background compression fails, the agent handles it on its next run.
+- **Auto-note**: saves durable facts or preferences from the exchange into the right store, without interrupting you. You can see what it saved in the status line and in `/optmem`.
+- **Auto-compress**: compresses memories while the session is idle instead of interrupting you. Older blocks compress with larger summary budgets so details survive longer. If a background model call keeps failing, it backs off exponentially and hands compressions to the agent in the meantime.
 
 In print and RPC modes, compression is left to the agent as usual.
 
@@ -45,7 +45,7 @@ Both stores are created on first use.
 
 ## Good to know
 
-- Uses the same store format as Python OptMem, and `memo.ts` runs standalone (`node memo.ts wake`, Node 22.18+ or 23.6+). Don't run Python `memo` and Pi on the same store at the same time.
+- `memo.ts` also runs standalone (`node memo.ts wake`, Node 22.18+ or 23.6+). Its summary tree layout and extra commands diverge from Python OptMem, so don't point Python `memo` at these stores.
 - `recall` takes a case-insensitive JavaScript regex.
 - Don't edit files under the memory directories by hand.
 
