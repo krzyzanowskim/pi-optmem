@@ -52,25 +52,22 @@ Other `/optmem` commands:
 
 Both stores are created on first use.
 
-## The port
+## Using an existing store or the CLI
 
-`memo.ts` is a TypeScript port of upstream OptMem at commit `f5b6a24a59b4` (`memo` is unchanged on upstream `main` at `1fb164c`). It uses the same fixed-width record format, so the Python original and this port can read the same store.
-
-Differences from the Python script:
-
-- **Locking**: Python uses `fcntl.flock` (`msvcrt` on Windows); Node has no `flock`, so this port uses an atomic `mkdir` lock. The two locks don't interlock. Don't run the Python script and a Pi session on the same store at the same time; sequential use is fine.
-- **Regex**: `recall` takes a JavaScript regex, so Python-only syntax like `(?i)` or `(?P<name>…)` fails. Searches are case-insensitive either way.
-- **Messages**: they name the tool `memo` instead of a script path, and `memo init` doesn't print an `AGENTS.md` block because the extension injects the instructions itself.
-
-You can also run `memo.ts` standalone:
+The bundled `memo.ts` uses the same store format as Python OptMem. To open an existing Python store, set `MEMORY_DIR` (for a project store, find its `<slug>-<hash>` folder under `~/.optmem/projects/`):
 
 ```bash
-node memo.ts wake
+node memo.ts wake                                   # global store (~/.optmem/memory)
+MEMORY_DIR=/path/to/store node memo.ts recall foo   # any other store
 ```
 
-That needs Node 22.18+ or 23.6+ to run TypeScript directly (on Node 22.6–22.17, add `--experimental-strip-types`).
+This needs Node 22.18+ or 23.6+ (on Node 22.6–22.17, add `--experimental-strip-types`).
 
-Don't edit anything inside the memory directories; `memo` manages them. Parallel Pi sessions in the same project share that project's store and the global store. Subagents must not run `memo` (the injected instructions already tell them so).
+Keep in mind:
+
+- **Don't mix Python and Node on a live store.** Python locks with `flock`, this port with an atomic `mkdir` lock, and the two don't interlock. Alternating between them is fine; running both at once is not.
+- **`recall` uses JavaScript regex**, so Python-only syntax like `(?i)` or `(?P<name>…)` won't work. Searches are case-insensitive.
+- **Don't edit files inside memory directories.** `memo` manages them. Parallel Pi sessions in the same project share that project's store and the global store. Subagents must not run `memo` (the injected instructions already say so).
 
 ## License
 
