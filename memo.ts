@@ -435,22 +435,26 @@ function logAppend(d: string, items: [string, string][]): number {
 }
 
 /** Write block [lo,hi). Only ever appends one record to one level file. */
-function treePut(d: string, lo: number, hi: number, text: string): boolean {
+function treePutLocked(d: string, lo: number, hi: number, text: string): boolean {
 	const size = hi - lo;
 	const width = treeRec(size);
+	const p = treePath(d, size);
+	repair(p, width);
+	if (count(p, width) !== Math.floor(lo / size)) return false;
+	const fd = openSync(p, "a");
+	try {
+		writeSync(fd, pad(text, width));
+		fsyncSync(fd);
+	} finally {
+		closeSync(fd);
+	}
+	return true;
+}
+
+function treePut(d: string, lo: number, hi: number, text: string): boolean {
 	const unlock = locked(d);
 	try {
-		const p = treePath(d, size);
-		repair(p, width);
-		if (count(p, width) !== Math.floor(lo / size)) return false;
-		const fd = openSync(p, "a");
-		try {
-			writeSync(fd, pad(text, width));
-			fsyncSync(fd);
-		} finally {
-			closeSync(fd);
-		}
-		return true;
+		return treePutLocked(d, lo, hi, text);
 	} finally {
 		unlock();
 	}
@@ -1064,6 +1068,18 @@ export interface MemoResult {
 	output: string;
 }
 
+function toMemoError(e: unknown): MemoResult | null {
+	if (e instanceof MemoError) return { code: 1, output: (e as Error).message };
+	const pe = e as NodeJS.ErrnoException;
+	if (pe && typeof pe.code === "string") {
+		const where = pretty(pe.path ? String(pe.path) : memoryDir());
+		// "ENOENT: no such file or directory, open '…'" -> "No such file or directory"
+		const why = String(pe.message).split(",")[0].replace(/^[A-Z]+: /, "");
+		return { code: 1, output: `${where}: ${why.charAt(0).toUpperCase()}${why.slice(1)}.` };
+	}
+	return null;
+}
+
 /** Run one memo command, same contract as the Python CLI: exit code + text. */
 export function runMemo(argv: string[]): MemoResult {
 	try {
@@ -1073,16 +1089,47 @@ export function runMemo(argv: string[]): MemoResult {
 		if (!Object.hasOwn(COMMANDS, cmd)) return { code: 1, output: `No such command: ${cmd}\n\n${USAGE}` };
 		return { code: 0, output: COMMANDS[cmd](context(), argv.slice(1)) };
 	} catch (e) {
-		if (e instanceof MemoError) return { code: 1, output: (e as Error).message };
-		const pe = e as NodeJS.ErrnoException;
-		if (pe && typeof pe.code === "string") {
-			const where = pretty(pe.path ? String(pe.path) : memoryDir());
-			// "ENOENT: no such file or directory, open '…'" -> "No such file or directory"
-			const why = String(pe.message).split(",")[0].replace(/^[A-Z]+: /, "");
-			return { code: 1, output: `${where}: ${why.charAt(0).toUpperCase()}${why.slice(1)}.` };
-		}
+		const r = toMemoError(e);
+		if (r) return r;
 		throw e;
 	}
+}
+
+export function napGuarded(range: string, text: string, expectedPrompt: string): MemoResult {
+	try {
+		const ctx = context();
+		const [lo, hi] = blockId(range);
+		const clean = check(ctx, text, summaryChars(ctx, hi - lo));
+		const unlock = locked(ctx.d);
+		try {
+			const T = logLen(ctx.d);
+			const todo = pending(ctx, T, 1);
+			if (!todo.length || todo[0][0] !== lo || todo[0][1] !== hi) {
+				return { code: 1, output: `Wrong block: ${range}. Run: ${ME} nap` };
+			}
+			if (cleanNapTask(napPrompt(ctx, lo, hi, 0)) !== cleanNapTask(expectedPrompt)) {
+				return { code: 1, output: `Block content changed since ${ME} nap prompt was read; stale summary discarded. Run: ${ME} nap` };
+			}
+			if (!treePutLocked(ctx.d, lo, hi, clean)) {
+				return { code: 1, output: `${lo}-${hi - 1} was settled or forgotten meanwhile.` };
+			}
+			return { code: 0, output: `${lo}-${hi - 1} saved.` };
+		} finally {
+			unlock();
+		}
+	} catch (e) {
+		const r = toMemoError(e);
+		if (r) return r;
+		return { code: 1, output: (e as Error).message };
+	}
+}
+
+export function cleanNapTask(p: string): string {
+	return p
+		.split("\n")
+		.filter((l) => !/^Run: /.test(l) && !/^(?:1 compression remains|\d+ compressions remain) after this one\.$/.test(l))
+		.join("\n")
+		.trim();
 }
 
 /** The newest `n` memories and this memory's entry limit: what auto-note

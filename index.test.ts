@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
@@ -521,4 +521,77 @@ test("auto-compress keeps memory text resembling its footer", async () => {
 	await flush();
 	assert.ok(seen.some((prompt) => prompt.includes("#0") && prompt.includes("1 compression remains after this one.")));
 	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
+test("background compressor discards stale summary after concurrent supersede and continues", async () => {
+	const dirs = store();
+	inDir(dirs.project, () => {
+		runMemo(["init"]);
+		runMemo(["note", "original alpha fact"]);
+		runMemo(["note", "second beta fact"]);
+		runMemo(["note", "third gamma fact"]);
+		runMemo(["note", "fourth delta fact"]);
+		runMemo(["note", "fifth epsilon fact"]);
+		runMemo(["note", "sixth zeta fact"]);
+	});
+	process.env.PI_OPTMEM_AUTONOTE = "0";
+	let calls = 0;
+	const pi = makePi();
+	await load(pi);
+	const ctx = makeCtx("tui", [], () => {
+		calls++;
+		if (calls === 1) {
+			inDir(dirs.project, () => runMemo(["supersede", "0", "updated alpha fact by concurrent session"]));
+			return { stopReason: "stop", content: [{ type: "text", text: "STALE_MARKER summary from old alpha" }] };
+		}
+		return { stopReason: "stop", content: [{ type: "text", text: "clean summary number " + calls }] };
+	});
+	await pi.events.get("session_start")!({}, ctx);
+	const deadline = Date.now() + 10_000;
+	while (Date.now() < deadline && inDir(dirs.project, () => stats()).pending > 0) {
+		await new Promise((r) => setTimeout(r, 25));
+	}
+	await flush();
+	await pi.events.get("session_shutdown")!({}, ctx);
+	assert.equal(inDir(dirs.project, () => stats()).pending, 0, "remaining compressions completed after discard");
+	const treeText = readFileSync(join(dirs.project, "TREE", "2"), "utf8");
+	assert.ok(!treeText.includes("STALE_MARKER"), "stale summary never written into TREE");
+});
+
+test("background compressor does not loop 32 times on real write error in path containing already", async () => {
+	const dirs = store();
+	const repo = join(dirs.root, "already-settled-app");
+	mkdirSync(join(repo, ".git"), { recursive: true });
+	const pDir = projectStoreDir(repo);
+	inDir(pDir, () => {
+		runMemo(["init"]);
+		for (let i = 0; i < 8; i++) runMemo(["note", "fact " + i]);
+		runMemo(["nap", "0-1", "pre compressed block"]);
+	});
+	const treeFile = join(pDir, "TREE", "2");
+	chmodSync(treeFile, 0o444);
+	const prevAutoNap = process.env.PI_OPTMEM_AUTONAP;
+	process.env.PI_OPTMEM_AUTONAP = "1";
+	try {
+		process.env.PI_OPTMEM_AUTONOTE = "0";
+		let modelCalls = 0;
+		const pi = makePi();
+		await load(pi);
+		const ctx = makeCtx("tui", [], () => {
+			modelCalls++;
+			return { stopReason: "stop", content: [{ type: "text", text: "clean summary line" }] };
+		});
+		ctx.cwd = repo;
+		await pi.events.get("session_start")!({}, ctx);
+		const deadline = Date.now() + 10_000;
+		while (modelCalls < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+		await new Promise((r) => setTimeout(r, 300));
+		await pi.events.get("session_shutdown")!({}, ctx);
+		assert.ok(modelCalls >= 1, "background compression attempted at least one model call");
+		assert.equal(modelCalls, 1, `real write failure must break after 1 model call, got ${modelCalls}`);
+	} finally {
+		chmodSync(treeFile, 0o644);
+		if (prevAutoNap === undefined) delete process.env.PI_OPTMEM_AUTONAP;
+		else process.env.PI_OPTMEM_AUTONAP = prevAutoNap;
+	}
 });

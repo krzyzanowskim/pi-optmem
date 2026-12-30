@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, rmdirSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, mkdirSync, openSync, readFileSync, rmSync, rmdirSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
-import { runMemo, stats } from "./memo.ts";
+import { cleanNapTask, napGuarded, runMemo, stats } from "./memo.ts";
 
 const cleanups: string[] = [];
 const memoPath = new URL("./memo.ts", import.meta.url).pathname;
@@ -251,7 +251,7 @@ test("delete erases in place and keeps secrets out of recall and rebuilt summari
 });
 
 test("supersede replaces a memory and excludes the stale version from recall and naps", () => {
-	const dir = fresh();
+	fresh();
 	run("note", "Q4 scope is A");
 	run("note", "unrelated quokka fact");
 	const res = run("supersede", "0", "Q4 scope is B");
@@ -336,4 +336,157 @@ test("note skips exact live duplicates and rejects NUL bytes", () => {
 	assert.match(run("note", "repeatable fact").output, /Already noted as #0\./);
 	assert.equal(stats().memories, 1);
 	assert.equal(run("note", "bad\0byte").code, 1);
+});
+
+test("napGuarded saves when prompt unchanged and rejects replay", () => {
+	fresh();
+	for (let i = 0; i < 4; i++) run("note", "fact " + i);
+	const p = run("nap").output;
+	const r = napGuarded("0-1", "clean pair summary", p);
+	assert.equal(r.code, 0, r.output);
+	assert.match(r.output, /0-1 saved\./);
+	assert.match(run("zoom", "0-3").output, /clean pair summary/);
+	const again = napGuarded("0-1", "replay summary", p);
+	assert.notEqual(again.code, 0);
+	assert.doesNotMatch(run("zoom", "0-3").output, /replay summary/);
+});
+
+test("napGuarded discards stale summary after delete or supersede changed block content", () => {
+	fresh();
+	run("note", "token SECRETabc here");
+	for (let i = 1; i < 4; i++) run("note", "fact " + i);
+	const p = run("nap").output;
+	assert.equal(run("delete", "0").code, 0);
+	const r = napGuarded("0-1", "compressed summary SECRETabc", p);
+	assert.equal(r.code, 1);
+	assert.ok(!run("zoom", "0-3").output.includes("compressed summary SECRETabc"));
+	assert.ok(!run("wake").output.includes("compressed summary SECRETabc"));
+
+	fresh();
+	for (let i = 0; i < 4; i++) run("note", "old fact " + i);
+	const p2 = run("nap").output;
+	assert.equal(run("supersede", "0", "new replacement fact").code, 0);
+	const r2 = napGuarded("0-1", "stale summary from before supersede", p2);
+	assert.equal(r2.code, 1);
+	assert.ok(!run("zoom", "0-3").output.includes("stale summary from before supersede"));
+});
+
+test("napGuarded releases store lock when napPrompt throws inside lock", () => {
+	const dir = fresh();
+	for (let i = 0; i < 32; i++) run("note", "fact " + i);
+	for (let i = 0; i < 200; i++) {
+		const r = run("nap");
+		const m = r.output.match(/^Compress memories #(\d+-\d+)/);
+		if (!m || m[1] === "0-31") break;
+		run("nap", m[1], "s");
+	}
+	const p = run("nap").output;
+	assert.ok(p.includes("#0-31"), "next nap block is 0-31: " + p.slice(0, 80));
+	const t16 = join(dir, "TREE", "16");
+	const recBytes = statSync(t16).size / 2;
+	const fd = openSync(t16, "r+");
+	try {
+		writeSync(fd, Buffer.alloc(recBytes, 0x20), 0, recBytes, 0);
+	} finally {
+		closeSync(fd);
+	}
+	const r = napGuarded("0-31", "summary", p);
+	assert.equal(r.code, 1, r.output);
+	assert.ok(!existsSync(join(dir, ".lockdir")), "lock released after napPrompt threw inside lock");
+	const t0 = Date.now();
+	assert.equal(run("config", "WAKE_LINES=96").code, 0);
+	assert.ok(Date.now() - t0 < 2_000, "store lock free immediately after inside-lock error");
+});
+
+test("napGuarded checks content after acquiring lock, rejecting summaries stale before lock release", async () => {
+	const mpath = new URL("./memo.ts", import.meta.url).href;
+	for (let round = 0; round < 3; round++) {
+		const dir = fresh();
+		run("note", "token SECRETxyz");
+		for (let i = 1; i < 4; i++) run("note", "f" + i);
+		const prompt = run("nap").output;
+		const lockDir = join(dir, ".lockdir");
+		mkdirSync(lockDir);
+		let exited = false;
+		const code = [
+			`import { napGuarded } from ${JSON.stringify(mpath)};`,
+			`console.log("ready");`,
+			`console.log(JSON.stringify(napGuarded("0-1", "stale summary SECRETxyz", process.argv[1])));`,
+		].join("\n");
+		const child = spawn(process.execPath, ["--input-type=module", "-e", code, prompt], {
+			env: { ...process.env, MEMORY_DIR: dir },
+		});
+		let out = "", err = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stderr.on("data", (d) => (err += d));
+		const done = new Promise<number | null>((resolve) => {
+			child.on("close", (c) => {
+				exited = true;
+				resolve(c);
+			});
+		});
+		let exitedWhileHeld = true;
+		try {
+			try {
+				const startDeadline = Date.now() + 10_000;
+				while (!out.includes("ready") && Date.now() < startDeadline) await new Promise((r) => setTimeout(r, 5));
+				assert.ok(out.includes("ready"), "guarded child started");
+				await new Promise((r) => setTimeout(r, 300));
+				exitedWhileHeld = exited;
+				const f = join(dir, "LOG.txt");
+				const b = readFileSync(f);
+				const date = b.subarray(3, 13).toString();
+				b.fill(0x20, 0, 319);
+				b.write(`#0 ${date} \0deleted`, 0);
+				writeFileSync(f, b);
+			} finally {
+				if (existsSync(lockDir)) rmdirSync(lockDir);
+			}
+			await done;
+		} finally {
+			if (!exited) child.kill();
+		}
+		assert.equal(exitedWhileHeld, false, `child must block on held lock until release (round ${round})`);
+		const res = JSON.parse(out.trim().split("\n").pop()!);
+		assert.notEqual(res.code, 0, `stale summary rejected after lock release: ${out} ${err}`);
+		const t2 = join(dir, "TREE", "2");
+		assert.ok(!existsSync(t2) || !readFileSync(t2, "utf8").includes("SECRETxyz"), "stale secret summary never written to TREE/2");
+	}
+});
+
+test("napGuarded ignores remaining-count-only changes and still rejects real block changes", () => {
+	for (const startN of [5, 13]) {
+		fresh();
+		for (let i = 0; i < startN; i++) run("note", "fact number " + i);
+		const p = run("nap").output;
+		assert.equal(run("note", "extra note changing count " + startN).code, 0);
+		const after = run("nap").output;
+		const lineOf = (s: string) => s.split("\n").find((l) => /compressions? remain after this one/.test(l));
+		assert.notEqual(lineOf(after), lineOf(p), `count line changed for startN=${startN}`);
+		const r = napGuarded("0-1", "valid summary for start " + startN, p);
+		assert.equal(r.code, 0, r.output);
+		assert.match(run("zoom", "0-3").output, new RegExp("valid summary for start " + startN));
+	}
+});
+
+test("cleanNapTask strips only Run and remaining-count lines, preserving block lines", () => {
+	const prompt = [
+		"Compress memories #0-1 into one line of at most 280 bytes.",
+		"Keep what has lasting effect, drop what does not. Invent nothing.",
+		"",
+		"  #0 2026-12-30 Note containing Run: inline text",
+		"  #1 2026-12-30 2 compressions remain after this one. with trailing text",
+		"2 compressions remain after this one.",
+		'Run: memo nap 0-1 "<your line>"',
+	].join("\n");
+	assert.equal(
+		cleanNapTask(prompt),
+		[
+			"Compress memories #0-1 into one line of at most 280 bytes.",
+			"Keep what has lasting effect, drop what does not. Invent nothing.",
+			"",
+			"  #0 2026-12-30 Note containing Run: inline text",
+			"  #1 2026-12-30 2 compressions remain after this one. with trailing text",
+		].join("\n"),
+	);
 });

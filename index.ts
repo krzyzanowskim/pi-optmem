@@ -29,7 +29,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { memoryDir, pretty, recent, runMemo, stats } from "./memo.ts";
+import { cleanNapTask, memoryDir, napGuarded, pretty, recent, runMemo, stats } from "./memo.ts";
 
 /** Compressions one idle stretch may do; the rest wait for the next one. */
 const NAPS_PER_IDLE = 32;
@@ -535,7 +535,6 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 		if (!model) return;
 		const pKnown = pSlot.wake ? inStore(pSlot.dir, () => recent(8)) : { lines: [], entryChars: 280 };
 		const gKnown = gSlot.wake ? inStore(gSlot.dir, () => recent(8)) : { lines: [], entryChars: 280 };
-		const entryChars = pSlot.wake ? pKnown.entryChars : gKnown.entryChars;
 		const msg = await ctx.modelRegistry
 			.streamSimple(
 				model,
@@ -581,12 +580,7 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 			const res = inStore(s.dir, () => runMemo(["nap"]));
 			const m = res.code === 0 ? res.output.match(/^Compress memories #(\d+-\d+) into one line of at most (\d+) bytes\./) : null;
 			if (!m) break;
-			// The prompt as memo prints it, minus the CLI instructions.
-			const task = res.output
-				.split("\n")
-				.filter((l) => !/^Run: |^(?:1 compression remains|\d+ compressions remain) after this one\.$/.test(l))
-				.join("\n")
-				.trim();
+			const task = cleanNapTask(res.output);
 			let line: string | null = null;
 			try {
 				line = await ask(
@@ -606,8 +600,11 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 				status(ctx, `compression failed (${s.scope}); the agent will do it`);
 				return;
 			}
-			const out = inStore(s.dir, () => runMemo(["nap", m[1], fitBytes(line, +m[2])]));
-			if (out.code !== 0) break;
+			const out = inStore(s.dir, () => napGuarded(m[1], fitBytes(line, +m[2]), res.output));
+			if (out.code !== 0) {
+				if (/^(?:Wrong block:|Block content changed since)/.test(out.output)) continue;
+				break;
+			}
 			s.napFailures = 0;
 			done++;
 		}
