@@ -1,6 +1,6 @@
 # pi-optmem
 
-[OptMem](https://github.com/VictorTaelin/OptMem) permanent memory for Pi.
+[OptMem](https://github.com/VictorTaelin/OptMem) permanent memory for Pi. Works together with [claude-optmem](https://github.com/krzyzanowskim/claude-optmem) for Claude Code — both share the same memory stores, so you can run Pi and Claude Code side by side on the same memories.
 
 ## Install
 
@@ -26,6 +26,14 @@ In the interactive TUI, two background jobs run between runs:
 - **Auto-compress**: compresses memories while the session is idle instead of interrupting you. Older blocks compress with larger summary budgets so details survive longer. If a background model call keeps failing, it backs off exponentially and hands compressions to the agent in the meantime.
 
 In print and RPC modes, compression is left to the agent as usual.
+
+## Using it alongside Claude Code
+
+Install [claude-optmem](https://github.com/krzyzanowskim/claude-optmem) in Claude Code alongside `pi-optmem` in Pi and they work together:
+
+- **Same stores, same memories**: both share byte-identical `memo.ts` and the exact same global (`~/.optmem/memory`) and project (`~/.optmem/projects/<slug>-<hash>`, keyed by git root) stores. A preference saved or auto-noted in Pi is recalled in Claude Code (immediately via `recall`/`search`, or on the next session's startup context), and vice versa.
+- **Safe concurrently**: both coordinate store writes through the same store locks and atomic `napGuarded` summary checks, so using Pi and Claude Code in the same repo at the same time won't corrupt stores or let a stale summary overwrite newer edits.
+- **Separate switches per tool**: background auto-note and auto-compress are controlled per host (`/optmem` here, `/optmem:optmem` in Claude Code). The memory stores and their contents are fully shared.
 
 ## Settings
 
