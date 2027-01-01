@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
+import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
 import { runMemo, stats } from "./memo.ts";
 import { projectRoot, projectStoreDir } from "./index.ts";
 
@@ -384,6 +385,64 @@ test("print mode injects the fixed snapshot and offers pending compression", asy
 	await pi.events.get("session_shutdown")!({}, ctx);
 });
 
+test("transcript hides failures the agent handles and keeps those the user must fix", async () => {
+	const dirs = store();
+	const pi = makePi();
+	await load(pi);
+	const ctx = makeCtx("print", [], () => ({ stopReason: "stop", content: "unused" }));
+	await pi.events.get("session_start")!({}, ctx);
+	const tool = pi.tools[0];
+	initTheme("dark");
+	const show = async (params: any) => {
+		const result = await tool.execute("1", params, undefined, undefined, ctx);
+		const component = new ToolExecutionComponent("memo", "1", params, {}, tool, { requestRender() {} } as any, process.cwd());
+		component.updateResult(result);
+		const collapsed = component.render(200).join("\n").trim();
+		component.setExpanded(true);
+		return { result, collapsed, expanded: component.render(200).join("\n") };
+	};
+	await show({ command: "note", args: ["first"] });
+	await show({ command: "note", args: ["second"] });
+	inDir(dirs.project, () => runMemo(["config", "WAKE_LINES=1"]));
+	for (const [params, error] of [
+		[{ command: "nap", args: ["0-1", "x".repeat(281)] }, "Too long: 281 bytes"],
+		[{ command: "nap", args: ["2-3", "x"] }, "Wrong block: 2-3"],
+		[{ command: "delete", args: ["99"] }, "No memory #99."],
+		[{ command: "recall", args: ["("] }, "bad regex"],
+		[{ command: "config", args: ["ENTRY_CHARS=0"] }, "must be a positive whole number"],
+		[{ command: "wake" }, "Cannot wake"],
+	] as [any, string][]) {
+		const shown = await show(params);
+		assert.ok(shown.result.content[0].text.includes(error), error);
+		assert.equal(shown.collapsed, "", error);
+		assert.ok(shown.expanded.includes(error), error);
+	}
+	assert.match((await show({ command: "recall", args: ["first"] })).collapsed, /recall/);
+	const search = await show({ command: "search", args: ["first", "unrelated"] });
+	assert.equal(search.result.details.exitCode, 0);
+	assert.match(search.result.content[0].text, /#0 .*first/);
+	assert.match((await show({ command: "import", args: [join(dirs.root, "missing.txt")] })).collapsed, /No such file/);
+	const bad = join(dirs.root, "bad.txt");
+	writeFileSync(bad, "not a memory\n");
+	assert.match((await show({ command: "import", args: [bad] })).collapsed, /expected 'YYYY-MM-DD/);
+	mkdirSync(join(dirs.project, ".lockdir"));
+	const realNow = Date.now;
+	let clock = realNow();
+	Date.now = () => (clock += 11_000);
+	try {
+		assert.match((await show({ command: "note", args: ["blocked"] })).collapsed, /locked by another process/);
+	} finally {
+		Date.now = realNow;
+	}
+	rmSync(join(dirs.project, ".lockdir"), { recursive: true });
+	writeFileSync(join(dirs.project, "config"), "ENTRY_CHARS = nope\n");
+	assert.match((await show({ command: "note", args: ["third"] })).collapsed, /must be a positive whole number/);
+	assert.match((await show({ command: "recall", args: ["first"] })).collapsed, /config line 1: ENTRY_CHARS must be/);
+	rmSync(dirs.project, { recursive: true });
+	assert.match((await show({ command: "note", args: ["fourth"] })).collapsed, /No memory at/);
+	await pi.events.get("session_shutdown")!({}, ctx);
+});
+
 test("TUI auto-note writes to project store and auto-compress settles", async () => {
 	const dirs = store();
 	const pi = makePi();
@@ -423,7 +482,7 @@ test("failed background compression returns to the agent", async () => {
 	const event = { systemPrompt: "BASE", systemPromptOptions: { sections: {} as Record<string, string> } };
 	const before = await pi.events.get("before_agent_start")!(event, ctx);
 	assert.match(before.message.content, /Compress memories #0-1/);
-	assert.ok(ctx.statuses.some((line) => line.includes("compression failed")));
+	assert.ok(!ctx.statuses.some((line) => line.includes("compression failed")));
 	await pi.events.get("session_shutdown")!({}, ctx);
 });
 

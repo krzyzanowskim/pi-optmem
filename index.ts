@@ -29,7 +29,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { cleanNapTask, memoryDir, napGuarded, pretty, recent, runMemo, stats } from "./memo.ts";
+import { cleanNapTask, memoryDir, type MemoResult, napGuarded, pretty, recent, runMemo, stats } from "./memo.ts";
 
 /** Compressions one idle stretch may do; the rest wait for the next one. */
 const NAPS_PER_IDLE = 32;
@@ -215,6 +215,10 @@ function findModel(registry: ExtensionContext["modelRegistry"], spec: string): E
 	return slash > 0 ? registry.find(spec.slice(0, slash), spec.slice(slash + 1)) : undefined;
 }
 
+function needsUser(command: string, res: MemoResult): boolean {
+	return res.code !== 0 && (command === "import" || /^(?:No memory at |The memory at |[~/]|[A-Z]:\\)/.test(res.output));
+}
+
 /** One line for a memo result in the transcript; expanding shows it all. */
 function summarize(command: string, output: string, failed: boolean): string {
 	const first = output.split("\n")[0];
@@ -234,7 +238,6 @@ function summarize(command: string, output: string, failed: boolean): string {
 		case "search":
 			return output.split("\n").pop() ?? first;
 		case "wake": {
-			if (output.startsWith("Cannot wake")) return `cannot wake yet: compression #${due?.[1] ?? "?"} needed`;
 			const n = output.split("\n").filter((l) => l.startsWith("#")).length;
 			return `${n} memory lines${/Not awake yet/.test(output) ? " · more parts" : ""}`;
 		}
@@ -423,15 +426,17 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 			if ((params.command === "recall" || params.command === "search") && params.scope === undefined && slots.length > 1) {
 				const parts: string[] = [];
 				let code = 0;
+				let userError = "";
 				for (const s of slots) {
-					const res = inStore(s.dir, () => runMemo(["recall", ...args]));
+					const res = inStore(s.dir, () => runMemo([params.command, ...args]));
 					if (res.code !== 0) code = res.code;
+					if (needsUser(params.command, res)) userError = res.output;
 					if (res.code !== 0 || res.output !== "No match.") parts.push(`${s.scope}:\n${res.output}`);
 				}
 				const text = parts.join("\n\n") || "No match.";
 				return {
 					content: [{ type: "text", text }],
-					details: { command: params.command, exitCode: code, summary: summarize(params.command, text, code !== 0) },
+					details: { command: params.command, exitCode: code, agentHandles: code !== 0 && !userError, summary: summarize(params.command, userError || text, code !== 0) },
 					...(code !== 0 ? { isError: true } : {}),
 				};
 			}
@@ -451,25 +456,30 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 			const failed = res.code !== 0 && !res.output.startsWith("Cannot wake");
 			return {
 				content: [{ type: "text", text: text || "(no output)" }],
-				details: { command: params.command, exitCode: res.code, scope: slot.scope, summary: summarize(params.command, text, failed) },
+				details: { command: params.command, exitCode: res.code, agentHandles: res.code !== 0 && !needsUser(params.command, res), scope: slot.scope, summary: summarize(params.command, text, failed) },
 				...(failed ? { isError: true } : {}),
 			};
 		},
 
-		renderCall(args, theme) {
+		renderCall(args, theme, context) {
 			let text = theme.fg("toolTitle", theme.bold("memo ")) + theme.fg("muted", args.command ?? "");
 			if (args.scope === "global") text += theme.fg("dim", " (global)");
 			const rest = (args.args ?? []).join(" ");
 			if (rest) text += ` ${theme.fg("dim", clip(rest, 80))}`;
-			return new Text(text, 0, 0);
+			context.state.call = new Text(text, 0, 0);
+			return context.state.call;
 		},
 
-		renderResult(result, { expanded, isPartial }, theme) {
+		renderResult(result, { expanded, isPartial }, theme, context) {
 			if (isPartial) return new Text(theme.fg("dim", "…"), 0, 0);
 			const out = result.content[0]?.type === "text" ? result.content[0].text : "";
-			const d = result.details as { command: string; exitCode: number; summary?: string } | undefined;
+			const d = result.details as { command: string; exitCode: number; agentHandles?: boolean; summary?: string } | undefined;
 			const failed = !!d && d.exitCode !== 0 && !out.startsWith("Cannot wake");
 			if (expanded) return new Text(failed ? theme.fg("error", out) : out, 0, 0);
+			if (d?.agentHandles) {
+				context.state.call.setText("");
+				return new Text("", 0, 0);
+			}
 			const line = d?.summary ?? summarize(d?.command ?? "", out, failed);
 			return new Text(theme.fg(failed ? "error" : "muted", clip(line, 120)), 0, 0);
 		},
@@ -597,7 +607,6 @@ Commands, with CLI arguments split into the args array (no shell quoting; a note
 				s.napFailures++;
 				s.napRetryAt = Date.now() + backoffMs(s.napFailures);
 				s.offerNap = true;
-				status(ctx, `compression failed (${s.scope}); the agent will do it`);
 				return;
 			}
 			const out = inStore(s.dir, () => napGuarded(m[1], fitBytes(line, +m[2]), res.output));
